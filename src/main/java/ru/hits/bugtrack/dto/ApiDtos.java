@@ -3,6 +3,7 @@ package ru.hits.bugtrack.dto;
 import jakarta.validation.constraints.*;
 import ru.hits.bugtrack.model.*;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.*;
 
 public final class ApiDtos {
@@ -34,4 +35,5 @@ public final class ApiDtos {
     public record HistoryView(UUID id, String actor, Instant at, String action,
                               String field, String before, String after, String comment) {}
     public record ApiError(String code, String message, Map<String, String> fields) {}
+    public record ReleaseView(UUID id, String version, LocalDate plannedDate, boolean released) {}
 }
