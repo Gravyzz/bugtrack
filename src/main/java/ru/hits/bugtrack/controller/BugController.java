@@ -37,4 +37,11 @@ public class BugController {
     public List<HistoryView> history(@PathVariable UUID bugId, HttpServletRequest request) {
         return bugs.history(sessions.requireUser(request), bugId);
     }
+
+    @PostMapping("/bugs/{bugId}/confirm")
+    public BugView confirm(@PathVariable UUID bugId,
+                           @Valid @RequestBody ConfirmBugRequest data,
+                           HttpServletRequest request) {
+        return bugs.confirm(sessions.requireUser(request), bugId, data);
+    }
 }

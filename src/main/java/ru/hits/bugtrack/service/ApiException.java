@@ -2,14 +2,20 @@ package ru.hits.bugtrack.service;
 
 import org.springframework.http.HttpStatus;
 
+import java.util.Map;
+
 public class ApiException extends RuntimeException {
     private final HttpStatus status;
     private final String code;
-
-    public ApiException(HttpStatus status, String code, String message) {
+    private final Map<String, String> fields;
+    public ApiException(HttpStatus status, String code, String message, Map<String, String> fields) {
         super(message);
         this.status = status;
         this.code = code;
+        this.fields = fields;
+    }
+    public ApiException(HttpStatus status, String code, String message) {
+        this(status,code,message, Map.of());
     }
     public HttpStatus getStatus() { return status; }
     public String getCode() { return code; }
@@ -22,5 +28,17 @@ public class ApiException extends RuntimeException {
     }
     public static ApiException forbidden() {
         return new ApiException(HttpStatus.FORBIDDEN, "FORBIDDEN", "Для этого действия недостаточно прав.");
+    }
+
+    public Map<String, String> getFields() {
+        return fields;
+    }
+
+    public static ApiException validation(String field, String message) {
+        return new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION", message, Map.of(field,message));
+    }
+
+    public static ApiException conflict(String message) {
+        return new ApiException(HttpStatus.CONFLICT, "CONFLICT", message);
     }
 }

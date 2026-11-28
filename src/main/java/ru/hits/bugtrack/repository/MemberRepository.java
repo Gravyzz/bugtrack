@@ -16,4 +16,6 @@ public interface MemberRepository extends JpaRepository<Member, UUID> {
 
     @EntityGraph(attributePaths = {"user", "roles"})
     List<Member> findByProjectIdAndActiveTrueOrderByUserNameAsc(UUID projectId);
+
+    Optional<Member> findByIdAndProjectIdAndActiveTrue(UUID id, UUID projectId);
 }
