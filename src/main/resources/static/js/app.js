@@ -10,7 +10,8 @@ let selectedProject = null;
 let renderVersion = 0;
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const date = value => new Intl.DateTimeFormat('ru-RU',{dateStyle:'short',timeStyle:'short',timeZone:'Europe/Moscow'}).format(new Date(value));
-const options = (map, selected='', all=false) => (all?'<option value="">Все</option>':'') + Object.entries(map).map(([key,label])=>`<option value="${key}" ${key===selected?'selected':''}>${label}</option>`).join('');
+const options = (map, selected='', all=false) => (all?'<option value="">Все</option>':'') + Object.entries(map).map(([key,label])=>`<option value="${esc(key)}" ${key===selected?'selected':''}>${esc(label)}</option>`).join('');
+const planDate = value => value ? value.split('-').reverse().join('.') : 'Не задан';
 
 class ApiError extends Error {
   constructor(status, data) { super(data.message || 'Не удалось выполнить действие.'); this.status=status; this.fields=data.fields || {}; }
@@ -121,7 +122,7 @@ async function bugList(projectId, version) {
     try {
       const data=await api(`/projects/${projectId}/bugs?${params}`);if(version!==renderVersion||n!==searchVersion)return;
       status.textContent=`Найдено: ${data.total}`;
-      document.querySelector('#bug-table').innerHTML=data.items.length?`<table><thead><tr><th>Номер</th><th>Заголовок</th><th>Статус</th><th>Приоритет</th><th>Исполнитель</th><th>Срок</th></tr></thead><tbody>${data.items.map(b=>`<tr><td><a href="#bug/${b.id}">${esc(b.code)}</a></td><td><a href="#bug/${b.id}">${esc(b.title)}</a></td><td>${labels.status[b.status]}</td><td>${labels.priority[b.priority]}</td><td>Не назначен</td><td>Не задан</td></tr>`).join('')}</tbody></table>`:'<p class="empty">Багов не найдено. Измените фильтры или создайте новый баг.</p>';
+      document.querySelector('#bug-table').innerHTML=data.items.length?`<table><thead><tr><th>Номер</th><th>Заголовок</th><th>Статус</th><th>Приоритет</th><th>Исполнитель</th><th>Срок</th></tr></thead><tbody>${data.items.map(b=>`<tr><td><a href="#bug/${b.id}">${esc(b.code)}</a></td><td><a href="#bug/${b.id}">${esc(b.title)}</a></td><td>${labels.status[b.status]}</td><td>${labels.priority[b.priority]}</td><td>${esc(b.assignee || 'Не назначен')}</td><td>${planDate(b.deadline)}</td></tr>`).join('')}</tbody></table>`:'<p class="empty">Багов не найдено. Измените фильтры или создайте новый баг.</p>';
       const pagination=document.querySelector('#pagination');pagination.innerHTML=data.totalPages>1?`<button class="btn secondary" id="prev" ${page===0?'disabled':''}>Назад</button><span>Страница ${page+1} из ${data.totalPages}</span><button class="btn secondary" id="next" ${page+1>=data.totalPages?'disabled':''}>Далее</button>`:'';
       document.querySelector('#prev')?.addEventListener('click',()=>load(page-1));document.querySelector('#next')?.addEventListener('click',()=>load(page+1));
     }catch(error){if(version===renderVersion&&n===searchVersion){status.textContent='';handleError(error);}}
@@ -167,17 +168,112 @@ function detail(label,value){return `<div><dt>${label}</dt><dd>${esc(value||'Н�
 async function bugCard(bugId,version) {
   const bug=await api('/bugs/'+bugId);const project=await api('/projects/'+bug.projectId);if(version!==renderVersion)return;
   selectedProject=project;document.title=`${bug.code} | BugTrack`;
+  const screen = bug.status === 'OPEN' && project.myRoles.includes('MANAGER') ? 'S10M' : 'S08';
   shell(`<h1>${esc(bug.code)} ${esc(bug.title)}</h1><p class="status-line"><span>Статус: ${labels.status[bug.status]}</span><span>Приоритет: ${labels.priority[bug.priority]}</span></p>
     <div class="card-grid"><dl class="details">${detail('Описание',bug.description)}${detail('Шаги воспроизведения',bug.steps)}${detail('Ожидаемый результат',bug.expected)}${detail('Фактический результат',bug.actual)}${detail('Окружение',bug.environment)}</dl>
-    <dl class="details">${detail('Автор',bug.author)}${detail('Серьёзность',labels.severity[bug.severity])}${detail('Исполнитель','Не назначен')}${detail('Проверяющий',bug.reviewer||'Не назначен')}${detail('Целевой релиз','Не выбран')}${detail('Дедлайн','Не задан')}${detail('Создан (Москва)',date(bug.createdAt))}</dl></div>
-    <div class="actions"><a class="btn secondary" href="#bug/${bug.id}/history">История</a><a class="btn secondary" href="#project/${bug.projectId}">К списку</a></div>`,'S08','bugs');
+    <dl class="details">${detail('Автор',bug.author)}${detail('Серьёзность',labels.severity[bug.severity])}${detail('Исполнитель',bug.assignee || 'Не назначен')}${detail('Проверяющий',bug.reviewer||'Не назначен')}${detail('Целевой релиз',bug.targetReleaseVersion || 'Не выбран')}${detail('Дедлайн',planDate(bug.deadline))}${bug.targetReleaseId ? detail('Мешает выпуску', bug.blocksRelease ? 'Да' : 'Нет') + detail('Основание', bug.basis) : ''}${detail('Создан (Москва)',date(bug.createdAt))}</dl></div>
+    <div class="actions">${canConfirmBug(bug, project) ? `<a class="btn" href="#bug/${bug.id}/confirm">Подтвердить и запланировать</a>` : ''}<a class="btn secondary" href="#bug/${bug.id}/history">История</a><a class="btn secondary" href="#project/${bug.projectId}">К списку</a></div>`,screen,'bugs');
+}
+function canConfirmBug(bug, project) {
+  return bug.status === 'NEW' && project.myRoles.includes('MANAGER');
+}
+
+async function confirmBug(bugId, version) {
+  const bug = await api('/bugs/' + bugId);
+  const project = await api('/projects/' + bug.projectId);
+  if (version !== renderVersion) return;
+
+  selectedProject = project;
+  document.title = `Планирование ${bug.code} | BugTrack`;
+  const heading = `<h1>Планирование ${esc(bug.code)}</h1>`;
+  const back = `<a class="btn secondary" href="#bug/${bug.id}">Отмена</a>`;
+
+  if (!canConfirmBug(bug, project)) {
+    shell(`${heading}<p>Подтверждение доступно руководителю для нового бага.</p>${back}`, 'S09', 'bugs');
+    return;
+  }
+
+  const releases = await  api('/projects/' + bug.projectId + '/releases');
+  if (version !== renderVersion) return;
+
+  const releaseItems = {'': 'Выберите релиз'};
+  for (const release of releases) {
+    if (!release.released) {
+      releaseItems[release.id] = `${release.version}, ${planDate(release.plannedDate)}`;
+    }
+  }
+  if (Object.keys(releaseItems).length === 1) {
+    shell(`${heading}<p>У проекта нет невыпущенных релизов.</p>${back}`, 'S09', 'bugs');
+    return;
+  }
+    const reviewers = {'' : 'Выберите проверяющего'};
+    const assignees = {'' : 'Не назначен'};
+
+    for (const member of project.members) {
+      if (member.roles.includes('MANAGER') || member.roles.includes('TESTER')) {
+        reviewers[member.id] = member.name;
+      }
+      if (member.roles.includes('DEVELOPER')) {
+        assignees[member.id] = member.name;
+      }
+    }
+
+  shell(`${heading}<form id="confirm-form" class="form">
+  ${field('blocksRelease', 'Мешает выпуску', {required: true, items: {'': 'Выберите', true: 'Да', false: 'Нет'}})}
+  ${field('priority', 'Приоритет', {required: true, items: labels.priority, value: bug.priority})}
+  ${field('targetReleaseId', 'Целевой релиз', {required: true, items: releaseItems})}
+  ${field('deadline', 'Дедлайн', {type: 'date', required: true})}
+  ${field('assigneeId', 'Исполнитель', {items: assignees})}
+  ${field('reviewerId', 'Проверяющий', {required: true, items: reviewers, value: bug.reviewerId})}
+  ${field('basis', 'Основание', {required: true, rows: true, max: 2000})}
+  <p>Дедлайн должен быть с сегодняшнего дня по дату релиза. Исполнителя можно выбрать позже.</p>
+  <p class="message" role="alert" tabindex="-1"></p>
+  <div class="actions"><button class="btn" type="submit">Сохранить</button>${back}</div>
+</form>`, 'S09', 'bugs');
+
+   const form = document.querySelector('#confirm-form');
+    const button = form.querySelector('button[type=submit]');
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (button.disabled) return;
+
+      const values = Object.fromEntries(new FormData(form));
+      const body = {
+        ...values,
+        expectedRevision: bug.revision,
+        basis: values.basis.trim(),
+        assigneeId: values.assigneeId || null,
+        blocksRelease: values.blocksRelease === 'true'
+      };
+
+      button.disabled = true;
+      button.textContent = 'Сохранение...';
+
+      try {
+        await api('/bugs/' + bug.id + '/confirm', {method: 'POST', body});
+        if (version === renderVersion) location.hash = '#bug/' + bug.id;
+      } catch (error) {
+        if (version !== renderVersion) return;
+
+        if (error.status === 401) {
+          handleError(error);
+        } else {
+          formErrors(error, form);
+          button.disabled = false;
+          button.textContent = 'Сохранить';
+        }
+      }
+    });
+
+
+
 }
 
 async function history(bugId,version) {
   const [bug,entries]=await Promise.all([api('/bugs/'+bugId),api('/bugs/'+bugId+'/history')]);
   const project=await api('/projects/'+bug.projectId);if(version!==renderVersion)return;selectedProject=project;
   document.title=`История ${bug.code} | BugTrack`;
-  shell(`<h1>История ${esc(bug.code)}</h1><ul class="history">${entries.map(h=>`<li><time datetime="${esc(h.at)}">${date(h.at)} (Москва)</time><p>${esc(h.actor)} ${h.action==='CREATED'?'создал баг со статусом «Новый»':esc(h.action)}.</p></li>`).join('')}</ul><a class="btn secondary" href="#bug/${bugId}">К карточке</a>`,'history','bugs');
+  shell(`<h1>История ${esc(bug.code)}</h1><ul class="history">${entries.map(h=>`<li><time datetime="${esc(h.at)}">${date(h.at)} (Москва)</time><p>${esc(h.actor)} ${esc({CREATED: 'создал баг со статусом "Новый"', CONFIRMED: 'подтвердил баг и перевёл его в статус "Открыт"'}[h.action] || h.action)}</p></li>`).join('')}</ul><a class="btn secondary" href="#bug/${bugId}">К карточке</a>`,'history','bugs');
 }
 
 function handleError(error){
@@ -192,7 +288,7 @@ async function render(){
   shell('<p role="status">Загрузка…</p>');
   try{
     if(parts[0]==='project'&&parts[1]){if(parts[2]==='new')await newBug(parts[1],version);else await bugList(parts[1],version);}
-    else if(parts[0]==='bug'&&parts[1]){if(parts[2]==='history')await history(parts[1],version);else await bugCard(parts[1],version);}
+    else if(parts[0]==='bug'&&parts[1]){if(parts[2]==='history')await history(parts[1],version);else if (parts[2] === 'confirm') await confirmBug(parts[1], version); else await bugCard(parts[1],version);}
     else await projects(version);
   }catch(error){if(version!==renderVersion)return;handleError(error);if(user){document.querySelector('main').insertAdjacentHTML('beforeend','<a class="btn secondary" href="#projects">Мои проекты</a>');}}
 }
