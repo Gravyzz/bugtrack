@@ -75,6 +75,14 @@ public class Bug {
     @Column(nullable = false, length = 20)
     private BugStatus status;
 
+    @Enumerated(EnumType.STRING)
+    @Column(length = 20)
+    private Resolution resolution;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "related_bug_id")
+    private Bug relatedBug;
+
     @Version
     private long revision;
 
@@ -127,6 +135,14 @@ public class Bug {
 
     public void confirmPlan(Release targetRelease, LocalDate deadline, String basis, Priority priority, Member reviewer,
                             Member assignee, boolean blockRelease) {
+        updatePlan(targetRelease,deadline,basis,priority,reviewer,assignee,blockRelease);
+        this.status = BugStatus.OPEN;
+
+    }
+
+
+    public void updatePlan(Release targetRelease, LocalDate deadline, String basis, Priority priority, Member reviewer,
+                            Member assignee, boolean blockRelease) {
         this.targetRelease = targetRelease;
         this.deadline = deadline;
         this.basis = basis;
@@ -134,6 +150,20 @@ public class Bug {
         this.reviewer = reviewer;
         this.assignee = assignee;
         this.blockRelease = blockRelease;
-        this.status = BugStatus.OPEN;
     }
+
+    public Resolution getResolution() {
+        return resolution;
+    }
+
+    public Bug getRelatedBug() {
+        return relatedBug;
+    }
+
+    public void reject(Resolution resolution, Bug relatedBug) {
+        this.resolution = resolution;
+        this.relatedBug = relatedBug;
+        this.status = BugStatus.REJECTED;
+    }
+
 }

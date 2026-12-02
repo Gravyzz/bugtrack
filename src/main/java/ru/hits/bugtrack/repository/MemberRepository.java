@@ -18,4 +18,8 @@ public interface MemberRepository extends JpaRepository<Member, UUID> {
     List<Member> findByProjectIdAndActiveTrueOrderByUserNameAsc(UUID projectId);
 
     Optional<Member> findByIdAndProjectIdAndActiveTrue(UUID id, UUID projectId);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select m from Member m where m.id = :id")
+    Optional<Member> lockById(@Param("id") UUID id);
 }

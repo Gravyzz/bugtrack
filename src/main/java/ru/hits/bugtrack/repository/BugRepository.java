@@ -4,10 +4,20 @@ import ru.hits.bugtrack.model.Bug;
 import org.springframework.data.jpa.repository.*;
 import org.springframework.data.repository.query.Param;
 import jakarta.persistence.LockModeType;
+import ru.hits.bugtrack.model.BugStatus;
+
 import java.time.Instant;
 import java.util.*;
 
 public interface BugRepository extends JpaRepository<Bug, UUID>, JpaSpecificationExecutor<Bug> {
     @EntityGraph(attributePaths = {"project", "author.user", "reviewer.user"})
     Optional<Bug> findById(UUID id);
+
+    @Query("select b.project.id from Bug b where b.id = :id")
+    Optional<UUID> findProjectId(@Param("id") UUID id);
+
+    Optional<Bug> findByProjectIdAndNumber(UUID projectId, int number);
+
+    long countByassigneeIdAndStatusInAndIdNot(UUID assigneeId, Collection<BugStatus> statuses, UUID bugId);
+
 }

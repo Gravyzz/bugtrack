@@ -33,7 +33,8 @@ public final class ApiDtos {
                           String author, String reviewer, Instant createdAt, long revision,
                           UUID reviewerId,  UUID assigneeId, String assignee,
                           UUID targetReleaseId, String targetReleaseVersion,
-                          LocalDate deadline, String basis, boolean blocksRelease) {}
+                          LocalDate deadline, String basis, boolean blocksRelease, Resolution resolution,
+                          UUID relatedBugId, String relatedBugCode) {}
     public record BugPage(List<BugView> items, long total, int page, int totalPages) {}
     public record HistoryView(UUID id, String actor, Instant at, String action,
                               String field, String before, String after, String comment) {}
@@ -50,4 +51,11 @@ public final class ApiDtos {
             UUID assigneeId,
             @NotNull Boolean blocksRelease
             ) {}
+
+    public record RejectBugRequest(
+            @NotNull @PositiveOrZero Long expectedRevision,
+            @NotNull Resolution resolution,
+            @NotBlank @Size(max = 2000) String reason,
+            @Size(max = 32) String duplicateCode
+    ) {}
 }
