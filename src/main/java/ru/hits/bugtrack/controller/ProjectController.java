@@ -20,4 +20,10 @@ public class ProjectController {
     public ProjectView get(@PathVariable UUID projectId, HttpServletRequest request) {
         return projects.get(sessions.requireUser(request), projectId);
     }
+
+    @GetMapping("/{projectId}/releases")
+    public List<ReleaseView> releases(@PathVariable UUID projectId,
+                                      HttpServletRequest request) {
+        return projects.listReleases(sessions.requireUser(request),projectId);
+    }
 }

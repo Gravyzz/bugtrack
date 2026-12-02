@@ -2,6 +2,7 @@ package ru.hits.bugtrack.model;
 
 import jakarta.persistence.*;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.Set;
 import java.util.UUID;
 
@@ -25,6 +26,24 @@ public class Bug {
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "reviewer_id")
     private Member reviewer;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "target_release_id")
+    private Release targetRelease;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "assignee_id")
+    private Member assignee;
+
+
+    @Column(name = "deadline")
+    private LocalDate deadline;
+
+    @Column(length = 2000)
+    private String basis;
+
+    @Column(name =  "blocks_release", nullable = false)
+    private boolean blockRelease;
 
     @Column(nullable = false, length = 200)
     private String title;
@@ -55,6 +74,14 @@ public class Bug {
     @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 20)
     private BugStatus status;
+
+    @Enumerated(EnumType.STRING)
+    @Column(length = 20)
+    private Resolution resolution;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "related_bug_id")
+    private Bug relatedBug;
 
     @Version
     private long revision;
@@ -99,4 +126,44 @@ public class Bug {
     public BugStatus getStatus() { return status; }
     public long getRevision() { return revision; }
     public Instant getCreatedAt() { return createdAt; }
+    public Release getTargetRelease() { return targetRelease; }
+    public Member getAssignee() { return assignee; }
+    public LocalDate getDeadline() { return deadline; }
+    public boolean isBlocksRelease() { return blockRelease; }
+    public String getBasis() { return basis; }
+
+
+    public void confirmPlan(Release targetRelease, LocalDate deadline, String basis, Priority priority, Member reviewer,
+                            Member assignee, boolean blockRelease) {
+        updatePlan(targetRelease,deadline,basis,priority,reviewer,assignee,blockRelease);
+        this.status = BugStatus.OPEN;
+
+    }
+
+
+    public void updatePlan(Release targetRelease, LocalDate deadline, String basis, Priority priority, Member reviewer,
+                            Member assignee, boolean blockRelease) {
+        this.targetRelease = targetRelease;
+        this.deadline = deadline;
+        this.basis = basis;
+        this.priority = priority;
+        this.reviewer = reviewer;
+        this.assignee = assignee;
+        this.blockRelease = blockRelease;
+    }
+
+    public Resolution getResolution() {
+        return resolution;
+    }
+
+    public Bug getRelatedBug() {
+        return relatedBug;
+    }
+
+    public void reject(Resolution resolution, Bug relatedBug) {
+        this.resolution = resolution;
+        this.relatedBug = relatedBug;
+        this.status = BugStatus.REJECTED;
+    }
+
 }

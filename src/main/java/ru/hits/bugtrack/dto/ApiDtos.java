@@ -3,6 +3,7 @@ package ru.hits.bugtrack.dto;
 import jakarta.validation.constraints.*;
 import ru.hits.bugtrack.model.*;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.*;
 
 public final class ApiDtos {
@@ -29,9 +30,32 @@ public final class ApiDtos {
     public record BugView(UUID id, UUID projectId, String code, String title, String description,
                           String steps, String expected, String actual, String environment,
                           Severity severity, Priority priority, BugStatus status,
-                          String author, String reviewer, Instant createdAt, long revision) {}
+                          String author, String reviewer, Instant createdAt, long revision,
+                          UUID reviewerId,  UUID assigneeId, String assignee,
+                          UUID targetReleaseId, String targetReleaseVersion,
+                          LocalDate deadline, String basis, boolean blocksRelease, Resolution resolution,
+                          UUID relatedBugId, String relatedBugCode) {}
     public record BugPage(List<BugView> items, long total, int page, int totalPages) {}
     public record HistoryView(UUID id, String actor, Instant at, String action,
                               String field, String before, String after, String comment) {}
     public record ApiError(String code, String message, Map<String, String> fields) {}
+    public record ReleaseView(UUID id, String version, LocalDate plannedDate, boolean released) {}
+
+    public record ConfirmBugRequest(
+            @NotNull @PositiveOrZero Long expectedRevision,
+            @NotNull Priority priority,
+            @NotNull UUID targetReleaseId,
+            @NotNull LocalDate deadline,
+            @NotBlank @Size(max = 2000) String basis,
+            @NotNull UUID reviewerId,
+            UUID assigneeId,
+            @NotNull Boolean blocksRelease
+            ) {}
+
+    public record RejectBugRequest(
+            @NotNull @PositiveOrZero Long expectedRevision,
+            @NotNull Resolution resolution,
+            @NotBlank @Size(max = 2000) String reason,
+            @Size(max = 32) String duplicateCode
+    ) {}
 }

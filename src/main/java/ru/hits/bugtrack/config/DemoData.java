@@ -10,7 +10,10 @@ import org.springframework.transaction.annotation.Transactional;
 import ru.hits.bugtrack.model.*;
 import ru.hits.bugtrack.repository.*;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.*;
+
 
 @Component
 @ConditionalOnProperty(name = "bugtrack.demo.enabled", havingValue = "true")
@@ -21,11 +24,13 @@ public class DemoData implements ApplicationRunner {
     private final MemberRepository members;
     private final PasswordEncoder passwords;
     private final String demoPassword;
+    private final ReleaseRepository releases;
 
-    public DemoData(UserRepository users, ProjectRepository projects, MemberRepository members,
+    public DemoData(UserRepository users, ProjectRepository projects, MemberRepository members, ReleaseRepository releases,
                     PasswordEncoder passwords, @Value("${bugtrack.demo.password}") String demoPassword) {
         this.users = users; this.projects = projects; this.members = members;
         this.passwords = passwords; this.demoPassword = demoPassword;
+        this.releases = releases;
     }
 
     @Override
@@ -36,6 +41,10 @@ public class DemoData implements ApplicationRunner {
         }
         Project shop = projects.findById(SHOP_ID).orElseGet(() -> projects.save(new Project(
             SHOP_ID, "SHOP", "Учебный интернет-магазин", "Учёт ошибок учебного интернет-магазина", null, 1)));
+        if (!releases.existsByProjectIdAndVersion(shop.getId(), "DEMO-1.0")) {
+            LocalDate plannedDate = LocalDate.now(ZoneId.of("Europe/Moscow")).plusWeeks(2);
+            releases.save(new Release(UUID.randomUUID(), shop, "DEMO-1.0", plannedDate));
+        }
         add(shop, "Захар", "zakhar@example.org", Set.of(Role.MANAGER, Role.TESTER));
         add(shop, "Иван", "ivan@example.org", Set.of(Role.DEVELOPER));
         add(shop, "Преподаватель", "observer@example.org", Set.of(Role.OBSERVER));
