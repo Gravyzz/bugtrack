@@ -26,7 +26,7 @@ public final class ApiDtos {
     public record UserView(UUID id, String name, String email, String csrfToken) {}
     public record MemberView(UUID id, String name, Set<Role> roles) {}
     public record ProjectView(UUID id, String key, String name, String description,
-                              Set<Role> myRoles, boolean canCreateBug, List<MemberView> members) {}
+                              Set<Role> myRoles, boolean canCreateBug, List<MemberView> members, UUID myMemberId) {}
     public record BugView(UUID id, UUID projectId, String code, String title, String description,
                           String steps, String expected, String actual, String environment,
                           Severity severity, Priority priority, BugStatus status,
@@ -57,5 +57,19 @@ public final class ApiDtos {
             @NotNull Resolution resolution,
             @NotBlank @Size(max = 2000) String reason,
             @Size(max = 32) String duplicateCode
+    ) {}
+    public record BugRevisionRequest (
+            @NotNull(message = "Передайте версию карточки")
+            @PositiveOrZero(message = "Версия не может быть отрицательной")
+            Long expectedRevision
+    ) {}
+
+    public record RefuseBugRequest (
+            @NotNull(message = "Передайте версию карточки")
+            @PositiveOrZero (message = "Версия не может быть отрицательной")
+            Long expectedRevision,
+            @NotBlank(message = "Укажите причину отказа")
+            @Size(max=2000, message="Не больше 2000 символов")
+            String reason
     ) {}
 }

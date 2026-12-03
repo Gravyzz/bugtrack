@@ -58,4 +58,41 @@ public class BugController {
                           HttpServletRequest request) {
         return bugs.reject(sessions.requireUser(request),bugId,data);
     }
+
+    @PostMapping("/bugs/{bugId}/take")
+    public BugView take(
+            @PathVariable UUID bugId,
+            @Valid @RequestBody
+            BugRevisionRequest data,
+            HttpServletRequest request
+    ) {
+        return bugs.take(
+                sessions.requireUser(request),
+                bugId,
+                data
+        );
+    }
+    @PostMapping("/bugs/{bugId}/refuse")
+    public BugView refuse(
+            @PathVariable UUID bugId,
+            @Valid @RequestBody
+            RefuseBugRequest data,
+            HttpServletRequest request
+    ) {
+        return bugs.refuse(
+                sessions.requireUser(request), bugId, data
+        );
+    }
+    @PostMapping("/bugs/{bugId}/resume")
+    public BugView resume(
+            @PathVariable UUID bugId,
+            @Valid @RequestBody
+            BugRevisionRequest data,
+            HttpServletRequest request
+    ) {
+        return bugs.resume (
+                sessions.requireUser(request), bugId, data
+        );
+    }
+
 }

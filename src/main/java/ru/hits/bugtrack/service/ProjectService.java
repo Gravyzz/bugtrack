@@ -38,7 +38,7 @@ public class ProjectService {
         var team = members.findByProjectIdAndActiveTrueOrderByUserNameAsc(project.getId()).stream()
             .map(m -> new MemberView(m.getId(), m.getUser().getName(), m.getRoles())).toList();
         return new ProjectView(project.getId(), project.getKey(), project.getName(), project.getDescription(),
-            membership.getRoles(), membership.canCreateBug(), team);
+            membership.getRoles(), membership.canCreateBug(), team, membership.getId());
     }
 
     @Transactional (readOnly = true)
