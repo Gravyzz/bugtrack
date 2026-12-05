@@ -36,6 +36,13 @@ public class Bug {
     private Member assignee;
 
 
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "fixed_release_id")
+    private Release fixedRelease;
+
+    @Column(name = "reopen_count", nullable = false)
+    private int reopenCount;
+
     @Column(name = "deadline")
     private LocalDate deadline;
 
@@ -163,6 +170,37 @@ public class Bug {
         this.reviewer = reviewer;
         this.assignee = assignee;
         this.blockRelease = blockRelease;
+    }
+
+    public void editDescription(String description) {
+        this.description = description;
+    }
+
+    public Release getFixedRelease() { return fixedRelease; }
+
+    public int getReopenCount() { return reopenCount; }
+
+    public void moveToRelease(Release release) {
+        this.targetRelease = release;
+        if (deadline != null && deadline.isAfter(release.getPlannedDate())) {
+            this.deadline = release.getPlannedDate();
+        }
+    }
+
+    public void reopen() {
+        status = BugStatus.OPEN;
+        resolution = null;
+        fixedRelease = null;
+        reopenCount++;
+    }
+
+    public void clearRejection() {
+        resolution = null;
+        relatedBug = null;
+    }
+
+    public void linkRecurrence(Bug original) {
+        relatedBug = original;
     }
 
     public Resolution getResolution() {
