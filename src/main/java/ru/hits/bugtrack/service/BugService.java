@@ -53,12 +53,12 @@ public class BugService {
 
     @Transactional
     public BugView confirm(UUID actorId, UUID bugId, ConfirmBugRequest data) {
-        return savePlan(actorId,bugId,data,true);
+        return savePlan(actorId, bugId, data, BugStatus.NEW, null);
     }
 
     @Transactional
     public BugView updatePlan(UUID actorId, UUID bugId, ConfirmBugRequest data) {
-        return savePlan(actorId,bugId,data,false);
+        return savePlan(actorId, bugId, data, null, null);
     }
     @PersistenceContext
     private EntityManager entityManager;
@@ -66,23 +66,29 @@ public class BugService {
     private record WorkContext(Member actor, Bug bug) {}
 
 
-    private BugView savePlan(UUID actorId, UUID bugId, ConfirmBugRequest data, boolean confirming) {
-        Bug bug = bugs.findById(bugId).orElseThrow(ApiException::notFound);
-        UUID projectId = bug.getProject().getId();
+    @Transactional
+    public BugView restore(UUID actorId, UUID bugId, RestoreBugRequest data) {
+        return savePlan(actorId, bugId, data.plan(), BugStatus.REJECTED, data.reason().strip());
+    }
+
+    private BugView savePlan(UUID actorId, UUID bugId, ConfirmBugRequest data, BugStatus from, String reason) {
+        UUID projectId = bugs.findProjectId(bugId).orElseThrow(ApiException::notFound);
         Member actor = access.requireMember(actorId, projectId);
         if (!actor.getRoles().contains(Role.MANAGER)) {
             throw ApiException.forbidden();
         }
 
-        if (bug.getRevision() != data.expectedRevision()) {
-            throw ApiException.conflict("Карточка устарела. Обновите её");
-        }
+        projects.lockById(projectId).orElseThrow(ApiException::notFound);
+        Bug bug = bugs.findById(bugId).orElseThrow(ApiException::notFound);
+        requireRevision(bug, data.expectedRevision());
+
         BugStatus status = bug.getStatus();
         boolean active = status == BugStatus.IN_PROGRESS || status == BugStatus.RETURNED;
-        if (confirming && status != BugStatus.NEW) {
-            throw ApiException.conflict("Подтвердить можно только новый баг");
+        if (from != null && status != from) {
+            throw ApiException.conflict(from == BugStatus.NEW ? "Подтвердить можно только новый баг"
+                : "Восстановить можно только отклонённый баг.");
         }
-        if (!confirming && status != BugStatus.OPEN && !active) {
+        if (from == null && status != BugStatus.OPEN && !active) {
             throw ApiException.conflict("В этом статусе план изменить нельзя");
         }
         Release release = releases.findByIdAndProjectId(data.targetReleaseId(), projectId)
@@ -119,9 +125,11 @@ public class BugService {
         }
 
         String basis = data.basis().strip();
-        String before = confirming ? null : planSnapshot(bug);
+        boolean restoring = from == BugStatus.REJECTED;
+        String before = restoring ? rejectionSnapshot(bug) : from == null ? planSnapshot(bug) : BugStatus.NEW.name();
+        if (restoring) bug.clearRejection();
 
-        if (confirming) {
+        if (from != null) {
             bug.confirmPlan(release,data.deadline(),basis,data.priority(),reviewer,assignee, data.blocksRelease());
         } else {
             bug.updatePlan(release,data.deadline(),basis,data.priority(),reviewer,assignee, data.blocksRelease());
@@ -130,12 +138,65 @@ public class BugService {
         flushBug();
         history.save(new HistoryEntry(
                 UUID.randomUUID(), bug, actor, Instant.now(),
-                confirming ? "CONFIRMED" : "PLAN_UPDATED",
-                confirming ? "status" : "plan",
-                confirming ? "NEW" : before,
-                confirming ? "OPEN" : planSnapshot(bug),
-                basis));
+                restoring ? "RESTORED" : from == null ? "PLAN_UPDATED" : "CONFIRMED",
+                from == null ? "plan" : "status",
+                before,
+                from == null ? planSnapshot(bug) : "OPEN",
+                restoring ? reason : basis));
         return view(bug);
+    }
+
+    private String rejectionSnapshot(Bug bug) {
+        Bug related = bug.getRelatedBug();
+        return "REJECTED: " + bug.getResolution() + (related == null ? "" : " " + bugCode(related));
+    }
+
+    @Transactional
+    public BugView reopen(UUID actorId, UUID bugId, RepeatBugRequest data) {
+        UUID projectId = bugs.findProjectId(bugId).orElseThrow(ApiException::notFound);
+        Member actor = access.requireMember(actorId, projectId);
+        if (!actor.canReview()) throw ApiException.forbidden();
+        projects.lockById(projectId).orElseThrow(ApiException::notFound);
+        Bug bug = bugs.findById(bugId).orElseThrow(ApiException::notFound);
+        Release fixed = requireClosedRelease(bug, data.expectedRevision());
+        if (fixed.isReleased()) throw ApiException.conflict("После выпуска создайте новый связанный баг.");
+
+        bug.reopen();
+        flushBug();
+        history.save(new HistoryEntry(UUID.randomUUID(), bug, actor, Instant.now(), "REOPENED", "status",
+            "CLOSED: " + fixed.getVersion(), "OPEN", data.reason().strip()));
+        return view(bug);
+    }
+
+    @Transactional
+    public BugView reportRecurrence(UUID actorId, UUID bugId, RepeatBugRequest data) {
+        UUID projectId = bugs.findProjectId(bugId).orElseThrow(ApiException::notFound);
+        Member actor = access.requireMember(actorId, projectId);
+        if (!actor.canCreateBug()) throw ApiException.forbidden();
+        Project project = projects.lockById(projectId).orElseThrow(ApiException::notFound);
+        Bug original = bugs.findById(bugId).orElseThrow(ApiException::notFound);
+        if (!requireClosedRelease(original, data.expectedRevision()).isReleased()) {
+            throw ApiException.conflict("Релиз ещё не выпущен. Переоткройте исходный баг.");
+        }
+
+        Instant now = Instant.now();
+        Bug recurrence = new Bug(UUID.randomUUID(), project, project.allocateBugNumber(), actor,
+            actor.canReview() ? actor : null, original.getTitle(), original.getDescription(), original.getSteps(),
+            original.getExpected(), original.getActual(), original.getEnvironment(), original.getSeverity(),
+            original.getPriority(), BugStatus.NEW, 0, now);
+        recurrence.linkRecurrence(original);
+        bugs.save(recurrence);
+        history.save(new HistoryEntry(UUID.randomUUID(), recurrence, actor, now, "RECURRENCE_REPORTED",
+            "relatedBug", null, bugCode(original), data.reason().strip()));
+        return view(recurrence);
+    }
+
+    private Release requireClosedRelease(Bug bug, Long revision) {
+        requireRevision(bug, revision);
+        if (bug.getStatus() != BugStatus.CLOSED || bug.getFixedRelease() == null) {
+            throw ApiException.conflict("Нужен закрытый баг с указанным релизом исправления.");
+        }
+        return bug.getFixedRelease();
     }
 
     private void flushBug() {
@@ -458,6 +519,8 @@ public class BugService {
                 assignee == null ? null : assignee.getUser().getName(), release == null ? null : release.getId(),
                 release == null ? null : release.getVersion(),b.getDeadline(),b.getBasis(),b.isBlocksRelease(),b.getResolution(),
                 b.getRelatedBug() == null ? null : b.getRelatedBug().getId(),
-                b.getRelatedBug() == null ? null : bugCode(b.getRelatedBug()));
+                b.getRelatedBug() == null ? null : bugCode(b.getRelatedBug()),
+                b.getFixedRelease() == null ? null : b.getFixedRelease().getVersion(),
+                b.getFixedRelease() != null && b.getFixedRelease().isReleased(), b.getReopenCount(), b.getAuthor().getId());
     }
 }

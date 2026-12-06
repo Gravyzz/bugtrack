@@ -1,22 +1,73 @@
 package ru.hits.bugtrack.service;
 
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import ru.hits.bugtrack.dto.ApiDtos.*;
-import ru.hits.bugtrack.model.Member;
-import ru.hits.bugtrack.model.Release;
-import ru.hits.bugtrack.repository.MemberRepository;
-import ru.hits.bugtrack.repository.ReleaseRepository;
+import ru.hits.bugtrack.model.*;
+import ru.hits.bugtrack.repository.*;
 
+import java.net.URI;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.stream.Collectors;
 import java.util.*;
 
 @Service
 public class ProjectService {
     private final MemberRepository members;
     private final ReleaseRepository releases;
-    public ProjectService(MemberRepository members, ReleaseRepository releases) {
+    private final ProjectRepository projects;
+    private final UserRepository users;
+    private final BugRepository bugs;
+    private final HistoryEntryRepository history;
+
+    private static final List<BugStatus> UNFINISHED = List.of(
+        BugStatus.NEW, BugStatus.OPEN, BugStatus.IN_PROGRESS, BugStatus.IN_REVIEW, BugStatus.RETURNED
+    );
+
+    public ProjectService(MemberRepository members, ReleaseRepository releases,
+                          ProjectRepository projects, UserRepository users,
+                          BugRepository bugs, HistoryEntryRepository history) {
         this.members = members;
         this.releases = releases;
+        this.projects = projects;
+        this.users = users;
+        this.bugs = bugs;
+        this.history = history;
+    }
+
+    @Transactional
+    public ProjectView create(UUID userId, CreateProjectRequest data) {
+        String repository = optionalText(data.repository());
+        if (repository != null && !isRepositoryLink(repository)) {
+            throw ApiException.validation("repository", "Укажите полный адрес репозитория с http:// или https://.");
+        }
+        var project = new Project(UUID.randomUUID(), data.key(), data.name().strip(),
+            optionalText(data.description()), repository, 1);
+        try {
+            project = projects.saveAndFlush(project);
+        } catch (DataIntegrityViolationException error) {
+            throw ApiException.duplicateField(error, "projects_project_key_key", "key", "Проект с таким ключом уже есть.");
+        }
+        Member membership = members.save(new Member(UUID.randomUUID(), users.getReferenceById(userId),
+            project, true, Set.of(Role.MANAGER)));
+        return view(membership);
+    }
+
+    private String optionalText(String value) {
+        return value == null || value.isBlank() ? null : value.strip();
+    }
+
+    private boolean isRepositoryLink(String value) {
+        try {
+            URI link = URI.create(value);
+            return link.getHost() != null && link.getUserInfo() == null
+                && ("https".equalsIgnoreCase(link.getScheme()) || "http".equalsIgnoreCase(link.getScheme()));
+        } catch (IllegalArgumentException error) {
+            return false;
+        }
     }
 
     @Transactional(readOnly = true)
@@ -41,15 +92,85 @@ public class ProjectService {
             membership.getRoles(), membership.canCreateBug(), team, membership.getId());
     }
 
-    @Transactional (readOnly = true)
-    public List<ReleaseView> listReleases(UUID userId,  UUID projectId) {
+    @Transactional(readOnly = true)
+    public List<ReleaseView> listReleases(UUID userId, UUID projectId) {
         requireMember(userId, projectId);
         return releases.findByProjectIdOrderByPlannedDateAscVersionAsc(projectId)
-                .stream()
-                .map(release -> new ReleaseView(release.getId(),
-                        release.getVersion(),
-                        release.getPlannedDate(),
-                        release.isReleased()))
-                .toList();
+            .stream().map(this::releaseView).toList();
+    }
+
+    @Transactional
+    public ReleaseView createRelease(UUID userId, UUID projectId, CreateReleaseRequest data) {
+        Member membership = requireMember(userId, projectId);
+        if (!membership.getRoles().contains(Role.MANAGER)) throw ApiException.forbidden();
+        try {
+            Release release = new Release(UUID.randomUUID(), membership.getProject(),
+                data.version().strip(), data.plannedDate());
+            return releaseView(releases.saveAndFlush(release));
+        } catch (DataIntegrityViolationException error) {
+            throw ApiException.duplicateField(error, "releases_project_id_version_key", "version",
+                "Релиз с таким номером уже есть в проекте.");
+        }
+    }
+
+    @Transactional(readOnly = true)
+    public ReleasePreview previewRelease(UUID userId, UUID projectId, UUID releaseId) {
+        Member manager = requireManager(userId, projectId);
+        Release release = releases.findByIdAndProjectId(releaseId, projectId).orElseThrow(ApiException::notFound);
+        var remaining = bugs.findByTargetReleaseIdAndStatusInOrderById(releaseId, UNFINISHED).stream()
+            .map(bug -> new ReleaseBugView(bug.getId(), manager.getProject().getKey() + "-" + bug.getNumber(),
+                bug.getTitle(), bug.getRevision()))
+            .toList();
+        return new ReleasePreview(releaseView(release), remaining);
+    }
+
+    @Transactional
+    public ReleaseView publishRelease(UUID userId, UUID projectId, UUID releaseId, PublishReleaseRequest data) {
+        Member manager = requireManager(userId, projectId);
+        projects.lockById(projectId).orElseThrow(ApiException::notFound);
+        Release release = releases.findByIdAndProjectId(releaseId, projectId).orElseThrow(ApiException::notFound);
+        if (release.isReleased()) throw ApiException.conflict("Релиз уже выпущен.");
+
+        List<Bug> remaining = bugs.lockReleaseBugs(releaseId, UNFINISHED);
+        Map<UUID, Long> revisions = remaining.stream().collect(Collectors.toMap(Bug::getId, Bug::getRevision));
+        if (!revisions.equals(data.expectedRevisions())) {
+            throw ApiException.conflict("Список незавершённых багов изменился. Откройте выпуск заново.");
+        }
+
+        Instant now = Instant.now();
+        if (!remaining.isEmpty()) {
+            Release next = nextRelease(projectId, releaseId, data.nextReleaseId());
+            for (Bug bug : remaining) {
+                LocalDate previousDeadline = bug.getDeadline();
+                bug.moveToRelease(next);
+                history.save(new HistoryEntry(UUID.randomUUID(), bug, manager, now,
+                    "RELEASE_MOVED", "targetRelease", release.getVersion(), next.getVersion(),
+                    Objects.equals(previousDeadline, bug.getDeadline()) ? null
+                        : "Срок: " + previousDeadline + " → " + bug.getDeadline()));
+            }
+        }
+
+        release.publish(now);
+        return releaseView(release);
+    }
+
+    private Member requireManager(UUID userId, UUID projectId) {
+        Member membership = requireMember(userId, projectId);
+        if (!membership.getRoles().contains(Role.MANAGER)) throw ApiException.forbidden();
+        return membership;
+    }
+
+    private Release nextRelease(UUID projectId, UUID releaseId, UUID nextReleaseId) {
+        if (nextReleaseId == null || releaseId.equals(nextReleaseId)) {
+            throw ApiException.validation("nextReleaseId", "Выберите другой невыпущенный релиз.");
+        }
+        LocalDate today = LocalDate.now(ZoneId.of("Europe/Moscow"));
+        return releases.findByIdAndProjectId(nextReleaseId, projectId)
+            .filter(candidate -> !candidate.isReleased() && !candidate.getPlannedDate().isBefore(today))
+            .orElseThrow(() -> ApiException.validation("nextReleaseId", "Выберите невыпущенный релиз этого проекта с актуальной датой."));
+    }
+
+    private ReleaseView releaseView(Release release) {
+        return new ReleaseView(release.getId(), release.getVersion(), release.getPlannedDate(), release.isReleased());
     }
 }
