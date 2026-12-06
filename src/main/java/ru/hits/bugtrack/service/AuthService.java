@@ -1,5 +1,6 @@
 package ru.hits.bugtrack.service;
 
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -26,6 +27,20 @@ public class AuthService {
         this.sessionService = sessionService;
         this.passwords = passwords;
         this.dummyHash = passwords.encode(UUID.randomUUID().toString());
+    }
+
+    @Transactional
+    public void register(RegisterRequest data) {
+        if (data.password().getBytes(StandardCharsets.UTF_8).length > 72) {
+            throw ApiException.validation("password", "Пароль должен занимать не больше 72 байт в UTF-8.");
+        }
+        String email = data.email().strip().toLowerCase(Locale.ROOT);
+        User user = new User(UUID.randomUUID(), data.name().strip(), email, passwords.encode(data.password()));
+        try {
+            users.saveAndFlush(user);
+        } catch (DataIntegrityViolationException error) {
+            throw ApiException.duplicateField(error, "app_users_email_key", "email", "Этот email уже зарегистрирован.");
+        }
     }
 
     public record LoginResult(String token, UserView user) {}
