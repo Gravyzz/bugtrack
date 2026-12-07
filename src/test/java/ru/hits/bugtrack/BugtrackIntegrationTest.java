@@ -666,4 +666,83 @@ class BugtrackIntegrationTest {
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(json.writeValueAsString(new BugRevisionRequest(returned.revision())))).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("IN_PROGRESS"));
     }
+
+    @Test void publishesReleaseAndMovesOnlyItsUnfinishedBugs() throws Exception {
+        WorkFixture fixture = workFixture();
+        BugView pending = openWorkBug(fixture, null);
+        BugView finished = openWorkBug(fixture, null);
+        markClosed(finished.id(), fixture.releaseId());
+        UUID next = newRelease(fixture, "TEST-2", pending.deadline().minusDays(1));
+
+        Login manager = login("zakhar@example.org");
+        String path = "/api/projects/" + fixture.projectId() + "/releases/" + fixture.releaseId();
+        mvc.perform(get(path + "/preview").cookie(manager.cookie()))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.remaining.length()").value(1))
+            .andExpect(jsonPath("$.remaining[0].id").value(pending.id().toString()));
+
+        mvc.perform(post(path + "/publish").cookie(manager.cookie()).header("X-CSRF-Token", manager.csrf())
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(json.writeValueAsString(new PublishReleaseRequest(next, Map.of()))))
+            .andExpect(status().isConflict());
+        assertThat(releases.findById(fixture.releaseId()).orElseThrow().isReleased()).isFalse();
+
+        mvc.perform(post(path + "/publish").cookie(manager.cookie()).header("X-CSRF-Token", manager.csrf())
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(json.writeValueAsString(new PublishReleaseRequest(next, Map.of(pending.id(), pending.revision())))))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.released").value(true));
+        var moved = bugService.get(fixture.managerUserId(), pending.id());
+        assertThat(moved.targetReleaseId()).isEqualTo(next);
+        assertThat(moved.deadline()).isEqualTo(pending.deadline().minusDays(1));
+        assertThat(bugService.get(fixture.managerUserId(), finished.id()).targetReleaseId()).isEqualTo(fixture.releaseId());
+        assertThat(bugService.history(fixture.managerUserId(), pending.id()))
+            .anyMatch(entry -> entry.action().equals("RELEASE_MOVED"));
+    }
+
+    @Test void reopensBeforeReleaseAndReportsRecurrenceAfterRelease() throws Exception {
+        WorkFixture fixture = workFixture();
+        BugView toReopen = openWorkBug(fixture, fixture.developerMemberId());
+        markClosed(toReopen.id(), fixture.releaseId());
+        BugView reopened = bugService.reopen(fixture.managerUserId(), toReopen.id(),
+            new RepeatBugRequest(toReopen.revision(), "Проверка снова не проходит"));
+        assertThat(reopened.status()).isEqualTo(BugStatus.OPEN);
+        assertThat(reopened.assigneeId()).isEqualTo(fixture.developerMemberId());
+        assertThat(reopened.reopenCount()).isOne();
+        assertThat(reopened.fixedReleaseVersion()).isNull();
+
+        markClosed(reopened.id(), fixture.releaseId());
+        jdbc.update("update releases set released_at = now() where id = ?", fixture.releaseId());
+        var reason = new RepeatBugRequest(reopened.revision(), "Воспроизводится после выпуска");
+        assertThatThrownBy(() -> bugService.reopen(fixture.managerUserId(), reopened.id(), reason))
+            .isInstanceOf(ApiException.class);
+        BugView report = bugService.reportRecurrence(fixture.developerUserId(), reopened.id(), reason);
+        assertThat(report.status()).isEqualTo(BugStatus.NEW);
+        assertThat(report.relatedBugId()).isEqualTo(reopened.id());
+    }
+
+    @Test void restoresRejectedBugWithNewPlanAndKeepsPreviousDecisionInHistory() {
+        WorkFixture fixture = workFixture();
+        BugView original = openWorkBug(fixture, null);
+        BugView newBug = bugService.create(fixture.managerUserId(), fixture.projectId(),
+            new CreateBugRequest("Дубликат", "Описание", "Шаги", "Ожидание", "Факт", null, Severity.MAJOR, Priority.HIGH));
+        BugView rejected = bugService.reject(fixture.managerUserId(), newBug.id(),
+            new RejectBugRequest(newBug.revision(), Resolution.DUPLICATE, "Первичное решение", original.code()));
+        BugView restored = bugService.restore(fixture.managerUserId(), rejected.id(),
+            new RestoreBugRequest(workPlan(fixture, rejected.revision(), null), "Дубликат отличался"));
+        assertThat(restored.status()).isEqualTo(BugStatus.OPEN);
+        assertThat(restored.resolution()).isNull();
+        assertThat(restored.relatedBugId()).isNull();
+        assertThat(bugService.history(fixture.managerUserId(), restored.id()))
+            .anyMatch(entry -> entry.action().equals("RESTORED") && entry.before().contains(original.code()));
+    }
+
+    private UUID newRelease(WorkFixture fixture, String version, LocalDate plannedDate) {
+        return new TransactionTemplate(transactionManager).execute(transaction ->
+            releases.save(new Release(UUID.randomUUID(), projects.getReferenceById(fixture.projectId()),
+                version, plannedDate)).getId());
+    }
+
+    private void markClosed(UUID bugId, UUID releaseId) {
+        jdbc.update("update bugs set status = 'CLOSED', resolution = 'FIXED', fixed_release_id = ? where id = ?", releaseId, bugId);
+    }
 }

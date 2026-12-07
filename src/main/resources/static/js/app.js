@@ -177,7 +177,8 @@ async function projectSettings(projectId, version, message='') {
     ${message?`<p role="status">${esc(message)}</p>`:''}
     ${releases.length?`<ul>${releases.map(release=>
       `<li>${esc(release.version)} — ${planDate(release.plannedDate)}, ${release.released?'выпущен':'не выпущен'}
-        </li>`).join('')}</ul>`:
+        ${!release.released && project.myRoles.includes('MANAGER')
+          ? `<a href="#project/${projectId}/publish/${release.id}">Выпустить</a>` : ''}</li>`).join('')}</ul>`:
       '<p class="empty">В проекте пока нет релизов.</p>'}
     ${project.myRoles.includes('MANAGER')?`<form id="release-form" class="form" novalidate>
       ${field('version','Номер нового релиза',{required:true,max:40})}
@@ -201,6 +202,40 @@ async function projectSettings(projectId, version, message='') {
       }
     });
   }
+}
+
+async function publishRelease(projectId, releaseId, version) {
+  const path = `/projects/${projectId}/releases/${releaseId}`;
+  const [preview, releases] = await Promise.all([api(path + '/preview'), api(`/projects/${projectId}/releases`)]);
+  if (version !== renderVersion) return;
+  const back = `<a class="btn secondary" href="#project/${projectId}/settings">К релизам</a>`;
+  if (preview.release.released) {
+    shell(`<h1>Релиз уже выпущен</h1>${back}`, 'S21', 'settings');
+    return;
+  }
+  document.title = `Выпуск ${preview.release.version} | BugTrack`;
+  const targets = {'': 'Выберите релиз'};
+  const today = new Intl.DateTimeFormat('sv-SE', {timeZone: 'Europe/Moscow', dateStyle: 'short'}).format(new Date());
+  for (const release of releases) {
+    if (!release.released && release.id !== releaseId && release.plannedDate >= today) {
+      targets[release.id] = `${release.version} — ${planDate(release.plannedDate)}`;
+    }
+  }
+  const hasRemaining = preview.remaining.length > 0;
+  shell(`<h1>Выпуск релиза ${esc(preview.release.version)}</h1>
+    ${hasRemaining ? `<p>Незавершённые баги</p><ul>${preview.remaining.map(bug =>
+      `<li><a href="#bug/${bug.id}">${esc(bug.code)}</a> — ${esc(bug.title)}</li>`).join('')}</ul>`
+      : '<p>Незавершённых багов нет.</p>'}
+    <form id="publish-form" class="form">
+      ${hasRemaining ? field('nextReleaseId', 'Перенести баги в релиз', {required: true, items: targets}) : ''}
+      ${hasRemaining && Object.keys(targets).length === 1 ? '<p>Сначала добавьте следующий релиз в настройках проекта.</p>' : ''}
+      <p class="message" role="alert" tabindex="-1"></p>
+      <div class="actions"><button class="btn" type="submit">Подтвердить выпуск</button>${back}</div>
+    </form>`, 'S21', 'settings');
+  const expectedRevisions = Object.fromEntries(preview.remaining.map(bug => [bug.id, bug.revision]));
+  submitSetupForm('#publish-form', path + '/publish', version, values => ({
+    nextReleaseId: values.nextReleaseId || null, expectedRevisions
+  }), () => { location.hash = `project/${projectId}/settings`; });
 }
 
 function submitSetupForm(selector, path, version, payload, onSuccess, method = 'POST') {
@@ -411,9 +446,17 @@ async function bugCard(bugId,version) {
     <dl class="details">${detail('Автор',bug.author)}${detail('Серьёзность',labels.severity[bug.severity])}${detail('Исполнитель',bug.assignee || 'Не назначен')}${detail('Проверяющий',bug.reviewer||'Не назначен')}${detail('Целевой релиз',bug.targetReleaseVersion || 'Не выбран')}${detail('Дедлайн',planDate(bug.deadline))}${bug.targetReleaseId ? detail('Мешает выпуску', bug.blocksRelease ? 'Да' : 'Нет') + detail('Основание', bug.basis) : ''}${detail('Создан (Москва)',date(bug.createdAt))}</dl></div>
     ${bug.status === 'REJECTED'
       ? `<dl class="details">${detail('Резолюция', rejectionLabels[bug.resolution])}</dl>` : ''}
-    ${bug.status === 'REJECTED' && bug.relatedBugId
+    ${bug.relatedBugId
       ? `<p>Исходный баг: <a href="#bug/${esc(bug.relatedBugId)}">${esc(bug.relatedBugCode)}</a></p>` : ''}
+    ${bug.fixedReleaseVersion ? `<dl class="details">${detail('Релиз исправления', bug.fixedReleaseVersion)}</dl>` : ''}
     <div class="actions">
+      ${bug.status === 'CLOSED' && bug.fixedReleasePublished && project.canCreateBug
+        ? `<a class="btn" href="#bug/${bug.id}/recurrence">Сообщить о повторении</a>` : ''}
+      ${bug.status === 'CLOSED' && bug.fixedReleaseVersion && !bug.fixedReleasePublished
+        && project.myRoles.some(role => ['MANAGER', 'TESTER'].includes(role))
+        ? `<a class="btn" href="#bug/${bug.id}/reopen">Переоткрыть</a>` : ''}
+      ${bug.status === 'REJECTED' && project.myRoles.includes('MANAGER')
+        ? `<a class="btn" href="#bug/${bug.id}/restore">Восстановить</a>` : ''}
       ${workflowButtons(bug, project)}
       ${canConfirmBug(bug, project)
       ? `<a class="btn" href="#bug/${bug.id}/confirm">Подтвердить и запланировать</a>` : ''}
@@ -436,16 +479,35 @@ function canEditPlan(bug, project) {
       ['OPEN', 'IN_PROGRESS', 'RETURNED'].includes(bug.status);
 }
 
-async function confirmBug(bugId, version, editing = false) {
+async function repeatBug(bugId, version, recurrence) {
+  const bug = await api('/bugs/' + bugId);
+  if (version !== renderVersion) return;
+  const title = recurrence ? 'Повторное проявление' : 'Переоткрытие бага';
+  const action = recurrence ? 'recurrence' : 'reopen';
+  document.title = `${title} ${bug.code} | BugTrack`;
+  shell(`<h1>${title} ${esc(bug.code)}</h1><form id="repeat-form" class="form">
+    ${field('reason','Причина',{required:true,rows:true,max:2000})}
+    <p class="message" role="alert" tabindex="-1"></p>
+    <div class="actions"><button class="btn" type="submit">Сохранить</button>
+    <a class="btn secondary" href="#bug/${bug.id}">Отмена</a></div></form>`, 'S23', 'bugs');
+  submitSetupForm('#repeat-form', `/bugs/${bugId}/${action}`, version, values => ({
+    reason: values.reason, expectedRevision: bug.revision
+  }), result => {
+    location.hash = `bug/${result.id}`;
+  });
+}
+
+async function confirmBug(bugId, version, editing = false, restoring = false) {
   const bug = await api('/bugs/' + bugId);
   const project = await api('/projects/' + bug.projectId);
   if (version !== renderVersion) return;
 
   selectedProject = project;
   document.title = `Планирование ${bug.code} | BugTrack`;
-  const heading = `<h1>Планирование ${esc(bug.code)}</h1>`;
+  const heading = `<h1>${restoring ? 'Восстановление' : 'Планирование'} ${esc(bug.code)}</h1>`;
   const back = `<a class="btn secondary" href="#bug/${bug.id}">Отмена</a>`;
-  const allowed = editing ? canEditPlan(bug,  project) : canConfirmBug(bug, project);
+  const allowed = restoring ? bug.status === 'REJECTED' && project.myRoles.includes('MANAGER')
+    : editing ? canEditPlan(bug, project) : canConfirmBug(bug, project);
 
   if (!allowed) {
     shell(`${heading}<p>Действие недоступно для текущей роли или статуса</p>${back}`, 'S09', 'bugs');
@@ -485,11 +547,12 @@ async function confirmBug(bugId, version, editing = false) {
   ${field('assigneeId', 'Исполнитель', {items: assignees, value: editing ? (bug.assigneeId ?? '') : ''})}
   ${field('reviewerId', 'Проверяющий', {required: true, items: reviewers, value: bug.reviewerId})}
   ${field('basis', 'Основание', {required: true, rows: true, max: 2000})}
+  ${restoring ? field('reason','Причина восстановления',{required:true,rows:true,max:2000}) : ''}
   <p>Дедлайн должен быть с сегодняшнего дня по дату релиза. Исполнителя можно выбрать позже.</p>
   <p id="plan-recommendation" aria-live="polite"></p>
   <p class="message" role="alert" tabindex="-1"></p>
   <div class="actions"><button class="btn" type="submit">Сохранить</button>${back}</div>
-</form>`, 'S09', 'bugs');
+</form>`, restoring ? 'S24' : 'S09', 'bugs');
 
   const form = document.querySelector('#confirm-form');
   const showRecommendation = () => {
@@ -537,7 +600,7 @@ async function confirmBug(bugId, version, editing = false) {
     event.preventDefault();
     if (button.disabled) return;
 
-    const values = Object.fromEntries(new FormData(form));
+    const {reason, ...values} = Object.fromEntries(new FormData(form));
     const body = {
       ...values,
       expectedRevision: bug.revision,
@@ -550,8 +613,10 @@ async function confirmBug(bugId, version, editing = false) {
     button.textContent = 'Сохранение...';
 
     try {
-      await api('/bugs/' + bug.id + (editing ? '/plan' : '/confirm'), {method: editing ? 'PUT'
-            : 'POST', body});
+      const endpoint = restoring ? '/restore' : editing ? '/plan' : '/confirm';
+      await api('/bugs/' + bug.id + endpoint, {
+        method: editing ? 'PUT' : 'POST', body: restoring ? {plan: body, reason} : body
+      });
       if (version === renderVersion) location.hash = '#bug/' + bug.id;
     } catch (error) {
       if (version !== renderVersion) return;
@@ -820,21 +885,25 @@ async function history(bugId, version) {
     REJECTED: 'отклонил баг',
     TAKEN: 'взял баг в работу',
     REFUSED: 'освободил баг и перевёл его в статус «Открыт»',
-    RESUMED: 'продолжил работу над возвращённым багом'
+    RESUMED: 'продолжил работу над возвращённым багом',
+    RELEASE_MOVED: 'перенёс баг в другой релиз',
+    REOPENED: 'переоткрыл баг',
+    RESTORED: 'восстановил отклонённый баг',
+    RECURRENCE_REPORTED: 'сообщил о повторном проявлении',
   };
 
   const rows = entries.map(h => `
     <li>
       <time datetime="${esc(h.at)}">${date(h.at)} (Москва)</time>
       <p>${esc(h.actor)} ${esc(actionLabels[h.action] || h.action)}.</p>
-      ${h.action === 'PLAN_UPDATED'
-      ? `<p>Было: ${esc(h.before)}</p><p>Стало: ${esc(h.after)}</p>` : ''}
+      ${h.before !== null ? `<p>Было: ${esc(h.before)}</p>` : ''}
+      ${h.after !== null ? `<p>Стало: ${esc(h.after)}</p>` : ''}
       ${h.comment ? `<p>${esc(h.comment)}</p>` : ''}
     </li>`).join('');
 
   shell(`<h1>История ${esc(bug.code)}</h1>
     <ul class="history">${rows}</ul>
-    <a class="btn secondary" href="#bug/${bugId}">К карточке</a>`, 'history', 'bugs');
+    <a class="btn secondary" href="#bug/${bugId}">К карточке</a>`, 'S25', 'bugs');
 }
 
 function handleError(error){
@@ -855,6 +924,7 @@ async function render(){
     if(parts[0]==='project'&&parts[1]){
       if(parts[2]==='new')await newBug(parts[1],version);
       else if(parts[2]==='settings')await projectSettings(parts[1],version);
+      else if(parts[2]==='publish' && parts[3])await publishRelease(parts[1],parts[3],version);
       else await bugList(parts[1],version);
     }
     else if(parts[0]==='projects'&&parts[1]==='new')newProject(version);
@@ -864,6 +934,9 @@ async function render(){
       else if (parts[2] === 'plan') await confirmBug(parts[1], version, true);
       else if (parts[2] === 'reject') await rejectBug(parts[1], version);
       else if (parts[2] === 'refuse') await refuseBug(parts[1], version);
+      else if (parts[2] === 'reopen') await repeatBug(parts[1], version, false);
+      else if (parts[2] === 'recurrence') await repeatBug(parts[1], version, true);
+      else if (parts[2] === 'restore') await confirmBug(parts[1], version, false, true);
       else await bugCard(parts[1], version);
     }
     else await projects(version);

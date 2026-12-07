@@ -59,6 +59,25 @@ public class BugController {
         return bugs.reject(sessions.requireUser(request),bugId,data);
     }
 
+    @PostMapping("/bugs/{bugId}/restore")
+    public BugView restore(@PathVariable UUID bugId, @Valid @RequestBody RestoreBugRequest data,
+                           HttpServletRequest request) {
+        return bugs.restore(sessions.requireUser(request), bugId, data);
+    }
+
+    @PostMapping("/bugs/{bugId}/reopen")
+    public BugView reopen(@PathVariable UUID bugId, @Valid @RequestBody RepeatBugRequest data,
+                          HttpServletRequest request) {
+        return bugs.reopen(sessions.requireUser(request), bugId, data);
+    }
+
+    @PostMapping("/bugs/{bugId}/recurrence")
+    @ResponseStatus(HttpStatus.CREATED)
+    public BugView recurrence(@PathVariable UUID bugId, @Valid @RequestBody RepeatBugRequest data,
+                              HttpServletRequest request) {
+        return bugs.reportRecurrence(sessions.requireUser(request), bugId, data);
+    }
+
     @PostMapping("/bugs/{bugId}/take")
     public BugView take(
             @PathVariable UUID bugId,
