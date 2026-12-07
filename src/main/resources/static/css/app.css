@@ -65,3 +65,35 @@ dl{margin:0}
 .pagination{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
 @media(min-width:1200px){.shell{margin-left:max(0px,calc((100vw - 1280px)/2))}}
 @media(max-width:700px){.header{padding:18px 20px;gap:20px}.nav{gap:20px}.account{font-size:12px}.content{padding:28px 20px}.filters,.card-grid{grid-template-columns:1fr}.card-grid{gap:32px}h1{font-size:25px}.form{width:100%}}
+
+#refuse-form [hidden] {
+  display: none;
+}
+
+#refuse-form .refuse-reason label {
+  top: 12px;
+  left: 14px;
+  padding: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+#refuse-form .refuse-reason textarea {
+  min-height: 128px;
+  padding: 42px 14px 12px;
+}
+
+#refuse-form .refuse-reason textarea:focus {
+  padding-left: 13px;
+}
+
+.saved-reason {
+  max-width: 640px;
+  width: 100%;
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
