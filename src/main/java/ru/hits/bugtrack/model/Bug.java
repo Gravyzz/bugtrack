@@ -140,6 +140,19 @@ public class Bug {
 
     }
 
+    public void take(Member assignee) {
+        this.assignee = assignee;
+        this.status = BugStatus.IN_PROGRESS;
+    }
+    public void refuse() {
+        this.assignee = null;
+        this.status = BugStatus.OPEN;
+    }
+
+    public void resume() {
+        this.status = BugStatus.IN_PROGRESS;
+    }
+
 
     public void updatePlan(Release targetRelease, LocalDate deadline, String basis, Priority priority, Member reviewer,
                             Member assignee, boolean blockRelease) {

@@ -12,6 +12,8 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.*;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
 
 @Service
 public class BugService {
@@ -58,6 +60,10 @@ public class BugService {
     public BugView updatePlan(UUID actorId, UUID bugId, ConfirmBugRequest data) {
         return savePlan(actorId,bugId,data,false);
     }
+    @PersistenceContext
+    private EntityManager entityManager;
+    private static final List<BugStatus> ACTIVE_WORK_STATUSES = List.of(BugStatus.IN_PROGRESS, BugStatus.RETURNED);
+    private record WorkContext(Member actor, Bug bug) {}
 
 
     private BugView savePlan(UUID actorId, UUID bugId, ConfirmBugRequest data, boolean confirming) {
@@ -216,6 +222,191 @@ public class BugService {
             return bug.getProject().getKey() + "-" + bug.getNumber();
         }
 
+    @Transactional
+    public BugView take(
+            UUID actorId,
+            UUID bugId,
+            BugRevisionRequest data
+    ) {
+        WorkContext context = lockWorkContext(actorId, bugId);
+        Member actor = context.actor();
+        Bug bug = context.bug();
+
+        requireDeveloper(actor);
+        requireRevision(bug, data.expectedRevision());
+
+        if (bug.getStatus() != BugStatus.OPEN) {
+            throw ApiException.conflict("Взять в работу можно только открытый баг");
+        }
+
+        Member previousAssignee = bug.getAssignee();
+        if (previousAssignee != null && ! previousAssignee.getId().equals(actor.getId())) {
+            throw ApiException.conflict(("Баг уже назначен другому разработчику"));
+        }
+
+        requireIndependentReviewer(bug,actor);
+
+        long activeCount = bugs.countByassigneeIdAndStatusInAndIdNot(
+                actor.getId(),
+                ACTIVE_WORK_STATUSES,
+                bug.getId());
+
+        if (activeCount>=3) {
+            throw ApiException.conflict("У вас уже три активных бага, завершите или освободите работу");
+        }
+
+        bug.take(actor);
+        flushBug();
+
+        recordStatusChange(
+                bug,
+                actor,
+                "TAKEN",
+                BugStatus.OPEN,
+                BugStatus.IN_PROGRESS,
+                "Исполнитель" + memberName(previousAssignee) + "->" + memberName(actor)
+        );
+
+        return view(bug);
+    }
+
+    @Transactional
+    public BugView refuse(
+            UUID actorId,
+            UUID bugId,
+            RefuseBugRequest data
+    ) {
+        WorkContext context = lockWorkContext(actorId, bugId);
+        Member actor = context.actor();
+        Bug bug = context.bug();
+
+        Member previousAssignee= bug.getAssignee();
+
+        boolean manager = actor.getRoles().contains(Role.MANAGER);
+        boolean ownAssignment = previousAssignee != null && previousAssignee.getId().equals(actor.getId());
+
+        if (!manager && !ownAssignment) {
+            throw ApiException.forbidden();
+        }
+        requireRevision (bug, data.expectedRevision());
+        if (bug.getStatus() != BugStatus.IN_PROGRESS) {
+            throw ApiException.conflict("Отказаться можно только от бага в работе");
+        }
+        String reason = data.reason() == null ? "" : data.reason().strip();
+
+        if (reason.isBlank() || reason.length() > 2000) {
+            throw ApiException.validation("reason", "Укажите причину от 1 до 2000 символов");
+        }
+        bug.refuse();
+        flushBug();
+
+        recordStatusChange(
+                bug,
+                actor,
+                "REFUSED",
+                BugStatus.IN_PROGRESS,
+                BugStatus.OPEN,
+                reason + "\nИсполнитель: " + memberName(previousAssignee) + "-> -"
+        );
+
+        return view(bug);
+    }
+
+    @Transactional
+    public BugView resume(
+            UUID actorId,
+            UUID bugId,
+            BugRevisionRequest data
+    ) {
+        WorkContext context = lockWorkContext(actorId,bugId);
+        Member actor = context.actor();
+        Bug bug = context.bug();
+
+        requireDeveloper(actor);
+
+        if(bug.getAssignee()==null || !bug.getAssignee().getId().equals(actor.getId())) {
+            throw ApiException.forbidden();
+        }
+
+        requireRevision(bug, data.expectedRevision());
+
+        if(bug.getStatus()!=BugStatus.RETURNED) {
+            throw ApiException.conflict("Продолжить работу можно только над возвращённым багом");
+        }
+
+        requireIndependentReviewer(bug,actor);
+        bug.resume();
+        flushBug();
+
+        recordStatusChange(
+                bug,
+                actor,
+                "RESUMED",
+                BugStatus.RETURNED,
+                BugStatus.IN_PROGRESS,
+                null
+        );
+        return view(bug);
+    }
+
+    private WorkContext lockWorkContext(UUID actorId, UUID bugId) {
+        UUID projectId = bugs.findProjectId(bugId).orElseThrow(ApiException::notFound);
+        Member actor = access.requireMember(actorId, projectId);
+        members.lockById(actor.getId()).orElseThrow(ApiException::notFound);
+        entityManager.refresh(actor);
+
+        if (!actor.isActive() || !actor.getProject().getId().equals(projectId) || !actor.getUser().getId().equals(actorId)) {
+            throw ApiException.notFound();
+        }
+        Bug bug = bugs.lockById(bugId).orElseThrow(ApiException::notFound);
+
+        return new WorkContext(actor, bug);
+    }
+
+    private void requireDeveloper(Member actor) {
+        if (!actor.getRoles().contains(Role.DEVELOPER)) {
+            throw ApiException.forbidden();
+        }
+    }
+    private void requireRevision(Bug bug, Long expectedRevision) {
+        if (expectedRevision == null ||expectedRevision<0) {
+            throw ApiException.validation("expectedRevision", "Передайте корректную версию карточки");
+        }
+        if (bug.getRevision() != expectedRevision.longValue()) {
+            throw ApiException.conflict("Карточка устарела. Загрузите актуальные данные");
+        }
+    }
+    private void requireIndependentReviewer(Bug bug, Member assignee) {
+        Member reviewer = bug.getReviewer();
+
+        if (reviewer == null || !reviewer.isActive() || !reviewer.canReview() || !reviewer.getProject().getId().equals(bug.getProject().getId())) {
+            throw ApiException.conflict("У бага должен быть активный проверяющий этого проекта");
+        }
+        if(reviewer.getUser().getId().equals(assignee.getUser().getId())) {
+            throw ApiException.conflict("Исполнитель не может проверять собственное исправление");
+        }
+    }
+
+    private void recordStatusChange(
+            Bug bug,
+            Member actor,
+            String action,
+            BugStatus before,
+            BugStatus after,
+            String comment
+    ) {
+        history.save(new HistoryEntry(
+                UUID.randomUUID(),
+                bug,
+                actor,
+                Instant.now(),
+                action,
+                "status",
+                before.name(),
+                after.name(),
+                comment
+        ));
+    }
 
 
     @Transactional(readOnly = true)

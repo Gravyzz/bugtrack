@@ -3,6 +3,7 @@ package ru.hits.bugtrack;
 import com.fasterxml.jackson.databind.*;
 import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
 import jakarta.servlet.http.Cookie;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.junit.jupiter.api.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -11,12 +12,20 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.*;
 import org.springframework.http.MediaType;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import ru.hits.bugtrack.config.DemoData;
+import ru.hits.bugtrack.dto.ApiDtos.*;
 import ru.hits.bugtrack.dto.ApiDtos.CreateBugRequest;
 import ru.hits.bugtrack.model.*;
 import ru.hits.bugtrack.repository.*;
+import ru.hits.bugtrack.service.ApiException;
 import ru.hits.bugtrack.service.BugService;
+
+import java.sql.SQLException;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.*;
 import java.util.concurrent.*;
 import static org.assertj.core.api.Assertions.*;
@@ -44,9 +53,123 @@ class BugtrackIntegrationTest {
     @Autowired UserSessionRepository sessions;
     @Autowired ProjectRepository projects;
     @Autowired BugService bugService;
-
+    @Autowired MemberRepository members;
+    @Autowired ReleaseRepository releases;
+    @Autowired JdbcTemplate jdbc;
+    @Autowired PlatformTransactionManager transactionManager;
     record Login(Cookie cookie, String csrf) {}
+    record WorkFixture(
+            UUID projectId,
+            UUID managerUserId,
+            UUID developerUserId,
+            UUID otherUserId,
+            UUID reviewerMemberId,
+            UUID developerMemberId,
+            UUID otherMemberId,
+            UUID releaseId
+    ) {}
 
+    WorkFixture workFixture() {
+        return new TransactionTemplate(transactionManager).execute(tx-> {
+            User manager = users.findByEmail("zakhar@example.org").orElseThrow();
+            User developer = users.findByEmail("ivan@example.org").orElseThrow();
+            User other = users.findByEmail("observer@example.org").orElseThrow();
+            String key = "W" + UUID.randomUUID().toString().replace("-", "").substring(0,9).toUpperCase(Locale.ROOT);
+            Project project = projects.save(new Project(UUID.randomUUID(), key, "Workflow test", null, null, 1));
+            Member reviewer = members.save(new Member(UUID.randomUUID(), manager, project, true, Set.of(Role.MANAGER, Role.TESTER)));
+            Member dev = members.save(new Member (UUID.randomUUID(), developer, project, true, Set.of(Role.DEVELOPER)));
+            Member second = members.save(new Member(UUID.randomUUID(), other, project, true, Set.of(Role.DEVELOPER)));
+            Release release = releases.save(new Release(UUID.randomUUID(), project, "TEST-1", LocalDate.now(ZoneId.of("Europe/Moscow")).plusDays(30)));
+            return new WorkFixture(
+                    project.getId(),
+                    manager.getId(),
+                    developer.getId(),
+                    other.getId(),
+                    reviewer.getId(),
+                    dev.getId(),
+                    second.getId(),
+                    release.getId()
+            );
+        });
+    }
+
+    ConfirmBugRequest workPlan(WorkFixture f, long revision, UUID asigneeId) {
+        return new ConfirmBugRequest(
+                revision,
+                Priority.HIGH,
+                f.releaseId(),
+                LocalDate.now(ZoneId.of("Europe/Moscow")).plusDays(5),
+                "План для проверки workflow",
+                f.reviewerMemberId(),
+                asigneeId,
+                false
+        );
+    }
+    BugView openWorkBug(WorkFixture f, UUID assigneeId) {
+        BugView created = bugService.create(
+                f.managerUserId(),
+                f.projectId(),
+                new CreateBugRequest(
+                        "Workflow" + UUID.randomUUID(),
+                        "Описание",
+                        "Шаги",
+                        "Ожидаемый результат",
+                        "Фактический результат",
+                        null,
+                        Severity.MAJOR,
+                        Priority.HIGH
+                )
+        );
+
+        return bugService.confirm(
+                f.managerUserId(),
+                created.id(),
+                workPlan(f, created.revision(), assigneeId)
+        );
+    }
+
+    long activeWorkCount(UUID memberId) {
+        return bugs.countByassigneeIdAndStatusInAndIdNot(
+                memberId,
+                List.of(BugStatus.IN_PROGRESS, BugStatus.RETURNED), new UUID(0,0)
+        );
+    }
+    List<Boolean> race(Runnable first, Runnable second) throws Exception {
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+
+        try {
+            List<Future<Boolean>> results = new ArrayList<>();
+            for (Runnable action : List.of(first, second)) {
+                results.add(pool.submit(() -> {
+                    ready.countDown();
+                    if (!start.await(10, TimeUnit.SECONDS)) {
+                        throw new AssertionError("Не запущена гонка");
+                    }
+
+                    try {
+                        action.run();
+                        return true;
+                    } catch (ApiException exception) {
+                        int status = exception.getStatus().value();
+                        if (status == 400 || status == 409) {
+                            return false;
+                        } throw exception;
+                    }
+                }));
+            }
+            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            return List.of(
+                    results.get(0).get(20, TimeUnit.SECONDS),
+                    results.get(1).get(20, TimeUnit.SECONDS)
+            );
+        } finally {
+            start.countDown();
+            pool.shutdown();
+        }
+    }
     Login login(String email) throws Exception {
         var response = mvc.perform(post("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
             .content(json.writeValueAsString(Map.of("email",email,"password","BugtrackDemo2026!"))))
@@ -176,5 +299,269 @@ class BugtrackIntegrationTest {
             assertThat(codes).hasSize(8);
         }
         assertThat(history.count()).isEqualTo(before+8);
+    }
+    @Test
+    void workTakeAndRefusePreservePlan() {
+        WorkFixture f = workFixture();
+        BugView open = openWorkBug(f, null);
+        BugView taken = bugService.take(f.developerUserId(), open.id(), new BugRevisionRequest(open.revision()));
+
+        assertThat(taken.status()).isEqualTo(BugStatus.IN_PROGRESS);
+        assertThat(taken.assigneeId()).isEqualTo(f.developerMemberId);
+        assertThat(taken.revision()).isEqualTo(open.revision() + 1);
+
+        BugView refused = bugService.refuse(
+                f.developerUserId(),
+                taken.id(),
+                new RefuseBugRequest(taken.revision(), "Не успеваю к сроку")
+        );
+        assertThat(refused.status()).isEqualTo(BugStatus.OPEN);
+        assertThat(refused.assigneeId()).isNull();
+        assertThat(refused.revision()).isEqualTo(taken.revision() + 1);
+        assertThat(refused.targetReleaseId()).isEqualTo(open.targetReleaseId());
+        assertThat(refused.deadline()).isEqualTo(open.deadline());
+        assertThat(refused.priority()).isEqualTo(open.priority());
+        assertThat(refused.reviewerId()).isEqualTo(open.reviewerId());
+        assertThat(refused.basis()).isEqualTo(open.basis());
+        assertThat(refused.blocksRelease()).isEqualTo(open.blocksRelease());
+        assertThat(bugService.history(f.managerUserId(), open.id())).extracting(HistoryView::action).containsExactly("CREATED", "CONFIRMED", "TAKEN", "REFUSED");
+    }
+    @Test
+    void workRejectsStaleRevisionWithoutWritingHistory() {
+        WorkFixture f = workFixture();
+        BugView open = openWorkBug(f, null);
+
+        bugService.updatePlan(f.managerUserId(), open.id(), workPlan(f, open.revision(), f.developerMemberId()));
+        int before = bugService.history(f.managerUserId(), open.id()).size();
+        assertThatThrownBy(() -> bugService.take(
+                f.developerUserId(),
+                open.id(),
+                new BugRevisionRequest(open.revision())
+        )).isInstanceOfSatisfying(ApiException.class, exception -> assertThat(exception.getStatus().value()).isEqualTo(409));
+        assertThat(bugService.history(f.managerUserId(), open.id())).hasSize(before);
+    }
+
+    @Test
+    void workChecksAssignmentRoleAndIndependentReviewer() {
+        WorkFixture f = workFixture();
+        BugView assigned = openWorkBug(f, f.developerMemberId());
+        assertThatThrownBy(() -> bugService.take(f.otherUserId(), assigned.id(), new BugRevisionRequest(assigned.revision()))).isInstanceOf(ApiException.class);
+
+        assertThatThrownBy(() -> bugService.take(f.managerUserId(), assigned.id(), new BugRevisionRequest(assigned.revision()))).isInstanceOfSatisfying(ApiException.class, exception ->
+                assertThat(exception.getStatus().value()).isEqualTo(403));
+
+
+        jdbc.update("insert into member_roles(member_id, role) values(?, 'DEVELOPER')", f.reviewerMemberId());
+
+        BugView free = openWorkBug(f, null);
+
+        assertThatThrownBy(() -> bugService.take(f.managerUserId(), free.id(), new BugRevisionRequest(
+                free.revision()))).isInstanceOfSatisfying(ApiException.class, exception ->
+                assertThat(exception.getStatus().value()).isEqualTo(409));
+    }
+
+    @Test
+    void workInactiveMemberCannotTake() {
+        WorkFixture f = workFixture();
+        BugView open = openWorkBug(f, null);
+
+
+        jdbc.update("update members set active = false where id = ?", f.developerMemberId());
+
+        assertThatThrownBy(() -> bugService.take(f.developerUserId(), open.id(), new BugRevisionRequest(open.revision()))).isInstanceOfSatisfying(ApiException.class, exception ->
+                assertThat(exception.getStatus().value()).isEqualTo(404));
+    }
+
+    @Test
+    void workRefuseChecksReasonOwnerAndAllowsManager() {
+        WorkFixture f = workFixture();
+        BugView open = openWorkBug(f, null);
+        BugView taken = bugService.take(f.developerUserId(), open.id(), new BugRevisionRequest(open.revision()));
+
+        assertThatThrownBy(() -> bugService.refuse(
+                f.developerUserId(), taken.id(), new RefuseBugRequest(taken.revision(), "   ")
+        )).isInstanceOf(ApiException.class);
+
+        assertThatThrownBy(() -> bugService.refuse(
+                f.otherUserId(), taken.id(), new RefuseBugRequest(taken.revision(), "Чужая задача")
+        )).isInstanceOfSatisfying(ApiException.class, exception ->
+                assertThat(exception.getStatus().value()).isEqualTo(403));
+
+        BugView result = bugService.refuse(
+                f.managerUserId(), taken.id(), new RefuseBugRequest(taken.revision(), "Освобождаю назначение")
+        );
+
+        assertThat(result.status()).isEqualTo(BugStatus.OPEN);
+        assertThat(result.assigneeId()).isNull();
+    }
+
+    @Test
+    void workReturnedCountsTowardLimitButCanResume() {
+        WorkFixture f = workFixture();
+        List<BugView> taken = new ArrayList<>();
+
+        for (int i = 0; i<3;i++) {
+            BugView open = openWorkBug(f, null);
+            taken.add(bugService.take(
+                    f.developerUserId(), open.id(), new BugRevisionRequest(open.revision())
+            ));
+        }
+        BugView returned = taken.getFirst();
+
+
+        jdbc.update("update bugs set status = 'RETURNED', revision = revision + 1 where id = ?", returned.id());
+
+
+        BugView fourth = openWorkBug(f, null);
+
+        assertThat(activeWorkCount(f.developerMemberId())).isEqualTo(3);
+
+        assertThatThrownBy(() -> bugService.take(
+                f.developerUserId(), fourth.id(), new BugRevisionRequest(fourth.revision())
+        )).isInstanceOfSatisfying(ApiException.class, exception ->
+                assertThat(exception.getStatus().value()).isEqualTo(409));
+
+        BugView fresh = bugService.get(f.developerUserId(), returned.id());
+
+        assertThatThrownBy(() -> bugService.resume(
+                f.otherUserId(), fresh.id(), new BugRevisionRequest(fresh.revision())
+        )).isInstanceOf(ApiException.class);
+
+        BugView resumed = bugService.resume(
+                f.developerUserId(), fresh.id(), new BugRevisionRequest(fresh.revision())
+        );
+
+        assertThat(resumed.status()).isEqualTo(BugStatus.IN_PROGRESS);
+
+        assertThat(resumed.assigneeId()).isEqualTo(f.developerMemberId());
+        assertThat(activeWorkCount(f.developerMemberId())).isEqualTo(3);
+
+        assertThatThrownBy(() -> bugService.resume(
+                f.developerUserId(), resumed.id(), new BugRevisionRequest(resumed.revision())
+        )).isInstanceOf(ApiException.class);
+    }
+
+    @Test
+    void workOnlyOneDeveloperCanTakeSameBug() throws Exception {
+        WorkFixture f = workFixture();
+        BugView open = openWorkBug(f, null);
+
+        List<Boolean> results = race(
+                () -> bugService.take(
+                        f.developerUserId(), open.id(),
+                        new BugRevisionRequest(open.revision())),
+                () -> bugService.take(
+                        f.otherUserId(), open.id(),
+                        new BugRevisionRequest(open.revision()))
+        );
+
+        assertThat(results).containsExactlyInAnyOrder(true, false);
+        assertThat(bugService.get(f.managerUserId(), open.id()).status()).isEqualTo(BugStatus.IN_PROGRESS);
+    }
+
+    @Test
+    void workConcurrentTakesCannotExceedLimit() throws Exception {
+        WorkFixture f = workFixture();
+
+        for (int i = 0;i<2;i++) {
+            BugView open = openWorkBug(f, null);
+            bugService.take(
+                    f.developerUserId(), open.id(), new BugRevisionRequest(open.revision())
+            );
+        }
+
+        BugView first = openWorkBug(f, null);
+        BugView second = openWorkBug(f, null);
+
+        List<Boolean> results = race(
+                () -> bugService.take(
+                        f.developerUserId(), first.id(),
+                        new BugRevisionRequest(first.revision())),
+                () -> bugService.take(
+                        f.developerUserId(), second.id(),
+                        new BugRevisionRequest(second.revision()))
+        );
+
+        assertThat(results).containsExactlyInAnyOrder(true, false);
+        assertThat(activeWorkCount(f.developerMemberId())).isEqualTo(3);
+    }
+
+    @Test
+    void workTakeAndReassignmentShareRecipientLock() throws Exception {
+        WorkFixture f = workFixture();
+
+        for (int i = 0;i<2;i++) {
+            BugView open = openWorkBug(f, null);
+            bugService.take(
+                    f.developerUserId(), open.id(), new BugRevisionRequest(open.revision())
+            );
+        }
+
+        BugView candidate = openWorkBug(f, null);
+        BugView otherOpen = openWorkBug(f, f.otherMemberId());
+
+        BugView otherActive = bugService.take(
+                f.otherUserId(), otherOpen.id(), new BugRevisionRequest(otherOpen.revision())
+        );
+
+        List<Boolean> results = race(
+                () -> bugService.take(
+                        f.developerUserId(), candidate.id(),
+                        new BugRevisionRequest(candidate.revision())),
+                () -> bugService.updatePlan(
+                        f.managerUserId(), otherActive.id(),
+                        workPlan(f, otherActive.revision(), f.developerMemberId()))
+        );
+
+        assertThat(results).containsExactlyInAnyOrder(true, false);
+        assertThat(activeWorkCount(f.developerMemberId())).isEqualTo(3);
+    }
+
+    @Test
+    void workEndpointsValidateRequestsAndReturnUpdateCard() throws Exception {
+        WorkFixture f = workFixture();
+        BugView open = openWorkBug(f, null);
+        Login developer = login("ivan@example.org");
+
+        String path = "/api/bugs/" + open.id();
+
+        mvc.perform(post(path + "/take")
+                .cookie(developer.cookie())
+                .header("X-CSRF-Token", developer.csrf())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{}")).andExpect(status().isBadRequest());
+
+        var takenResponse = mvc.perform(post(path + "/take")
+                .cookie(developer.cookie())
+                .header("X-CSRF-Token", developer.csrf())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(new BugRevisionRequest(open.revision())))).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("IN_PROGRESS")).andReturn().getResponse();
+
+        long revision = json.readTree(takenResponse.getContentAsString()).get("revision").asLong();
+
+        mvc.perform(post(path+"/refuse")
+                .cookie(developer.cookie())
+                .header("X-CSRF-Token", developer.csrf())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(new RefuseBugRequest(revision, "   ")))).andExpect(status().isBadRequest()).andExpect(jsonPath("$.fields.reason").exists());
+
+        mvc.perform(post(path + "/refuse")
+                .cookie(developer.cookie())
+                .header("X-CSRF-Token", developer.csrf())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(new RefuseBugRequest(revision, "Нет времени")))).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("OPEN"));
+
+        BugView againOpen = bugService.get(f.developerUserId(), open.id());
+        BugView againTaken = bugService.take(f.developerUserId(), open.id(), new BugRevisionRequest(againOpen.revision()));
+
+        jdbc.update("update bugs set status = 'RETURNED', revision = revision + 1 where id = ?", againTaken.id());
+
+        BugView returned = bugService.get(f.developerUserId(), open.id());
+
+        mvc.perform(post(path + "/resume")
+                .cookie(developer.cookie())
+                .header("X-CSRF-Token", developer.csrf())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(new BugRevisionRequest(returned.revision())))).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("IN_PROGRESS"));
     }
 }

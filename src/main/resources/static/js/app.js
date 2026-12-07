@@ -167,10 +167,130 @@ async function newBug(projectId,version) {
 
 function detail(label,value){return `<div><dt>${label}</dt><dd>${esc(value||'Не указан')}</dd></div>`;}
 
+function canTakeBug(bug, project) {
+  return project.myRoles.includes('DEVELOPER')
+      && bug.status === 'OPEN'
+      && (!bug.assigneeId || bug.assigneeId === project.myMemberId)
+      && Boolean(bug.reviewerId)
+      && bug.reviewerId !== project.myMemberId;
+}
+
+function canRefuseBug(bug, project) {
+  return bug.status === 'IN_PROGRESS'
+      && (
+          project.myRoles.includes('MANAGER')
+          || bug.assigneeId === project.myMemberId
+      );
+}
+
+function canResumeBug(bug, project) {
+  return project.myRoles.includes('DEVELOPER')
+      && bug.status === 'RETURNED'
+      && bug.assigneeId === project.myMemberId
+      && Boolean(bug.reviewerId)
+      && bug.reviewerId !== project.myMemberId;
+}
+
+function workflowButtons(bug, project) {
+  return `
+    ${canTakeBug(bug, project)
+      ? '<button class="btn" type="button" data-workflow="take">Взять в работу</button>'
+      : ''}
+
+    ${canRefuseBug(bug, project)
+      ? `<a class="btn secondary" href="#bug/${bug.id}/refuse">
+           Отказаться от выполнения
+         </a>`
+      : ''}
+
+    ${canResumeBug(bug, project)
+      ? '<button class="btn" type="button" data-workflow="resume">Продолжить работу</button>'
+      : ''}
+  `;
+}
+
+function workflowScreen(bug, project)
+{
+  if (bug.status === 'REJECTED') return 'S18';
+  if (bug.status === 'IN_PROGRESS') return 'S11';
+  if (bug.status === 'RETURNED') return 'S15';
+
+  if (bug.status === 'OPEN') {
+    return project.myRoles.includes('MANAGER') ? 'S10M' : 'S10';
+  }
+
+  return 'S08';
+}
+
+function bindWorkflowButtons(bug, version) {
+  const buttons = [
+    ...document.querySelectorAll('[data-workflow]')
+  ];
+
+  for (const button of buttons) {
+    button.addEventListener('click', async () => {
+      if (button.disabled) return;
+
+      const operation = button.dataset.workflow;
+      const originalText = button.textContent;
+
+      buttons.forEach(item => item.disabled = true);
+      button.textContent = 'Сохранение…';
+
+      try {
+        await api(`/bugs/${bug.id}/${operation}`, {
+          method: 'POST',
+          body: {
+            expectedRevision: bug.revision
+          }
+        });
+
+        if (version !== renderVersion) return;
+
+        await render();
+      } catch (error) {
+        if (version !== renderVersion) return;
+
+        if (error.status === 401) {
+          handleError(error);
+          return;
+        }
+
+        const uncertain = !(error instanceof ApiError) || error.status === 0 || error.status >= 500;
+
+        showPageError(
+          uncertain
+            ? 'Результат действия не подтверждён. Загрузите актуальную карточку перед повтором.'
+            : error.message
+        );
+
+        button.textContent = originalText;
+
+        if (error.status === 409 || uncertain) {
+          if (!document.querySelector('#reload-workflow')) {
+            const reload = document.createElement('button');
+
+            reload.id = 'reload-workflow';
+            reload.type = 'button';
+            reload.className = 'btn secondary';
+            reload.textContent = 'Загрузить актуальную карточку';
+
+            reload.addEventListener('click', () => render());
+
+            document.querySelector('#page-error').after(reload);
+          }
+        } else {
+          buttons.forEach(item => item.disabled = false);
+        }
+      }
+    });
+  }
+}
+
 async function bugCard(bugId,version) {
   const bug=await api('/bugs/'+bugId);const project=await api('/projects/'+bug.projectId);if(version!==renderVersion)return;
   selectedProject=project;document.title=`${bug.code} | BugTrack`;
-  const screen = bug.status === 'REJECTED' ? 'S18' : canEditPlan(bug, project) ? 'S10M' : 'S08';
+  const screen = workflowScreen(bug, project);
   shell(`<h1>${esc(bug.code)} ${esc(bug.title)}</h1><p class="status-line"><span>Статус: ${labels.status[bug.status]}</span><span>Приоритет: ${labels.priority[bug.priority]}</span></p>
     <div class="card-grid"><dl class="details">${detail('Описание',bug.description)}${detail('Шаги воспроизведения',bug.steps)}${detail('Ожидаемый результат',bug.expected)}${detail('Фактический результат',bug.actual)}${detail('Окружение',bug.environment)}</dl>
     <dl class="details">${detail('Автор',bug.author)}${detail('Серьёзность',labels.severity[bug.severity])}${detail('Исполнитель',bug.assignee || 'Не назначен')}${detail('Проверяющий',bug.reviewer||'Не назначен')}${detail('Целевой релиз',bug.targetReleaseVersion || 'Не выбран')}${detail('Дедлайн',planDate(bug.deadline))}${bug.targetReleaseId ? detail('Мешает выпуску', bug.blocksRelease ? 'Да' : 'Нет') + detail('Основание', bug.basis) : ''}${detail('Создан (Москва)',date(bug.createdAt))}</dl></div>
@@ -179,6 +299,7 @@ async function bugCard(bugId,version) {
     ${bug.status === 'REJECTED' && bug.relatedBugId
       ? `<p>Исходный баг: <a href="#bug/${esc(bug.relatedBugId)}">${esc(bug.relatedBugCode)}</a></p>` : ''}
     <div class="actions">
+      ${workflowButtons(bug, project)}
       ${canConfirmBug(bug, project)
       ? `<a class="btn" href="#bug/${bug.id}/confirm">Подтвердить и запланировать</a>` : ''}
       ${canEditPlan(bug, project)
@@ -188,6 +309,7 @@ async function bugCard(bugId,version) {
       <a class="btn secondary" href="#bug/${bug.id}/history">История</a>
       <a class="btn secondary" href="#project/${bug.projectId}">К списку</a>
     </div>`, screen, 'bugs');
+  bindWorkflowButtons(bug, version);
 }
 
 function canConfirmBug(bug, project) {
@@ -402,6 +524,173 @@ async function rejectBug(bugId, version) {
   });
 }
 
+async function refuseBug(bugId, version) {
+  const bug = await api('/bugs/' + bugId);
+  const project = await api('/projects/' + bug.projectId);
+
+  if (version !== renderVersion) return;
+
+  selectedProject = project;
+  document.title = `Отказ от выполнения ${bug.code} | BugTrack`;
+
+  const draftKey = `bugtrack.refuse.${user.id}.${bug.id}`;
+  const back = `
+    <a class="btn secondary" href="#bug/${bug.id}">Отмена</a>
+  `;
+
+  let draft = '';
+
+  try {
+    draft = sessionStorage.getItem(draftKey) || '';
+  } catch {}
+
+  if (!canRefuseBug(bug, project)) {
+    shell(`
+      <h1>Отказ от выполнения ${esc(bug.code)}</h1>
+      <p>Действие недоступно для текущего участника или статуса.</p>
+
+      ${draft
+        ? `<p>Сохранённая причина:</p>
+           <pre class="saved-reason">${esc(draft)}</pre>`
+        : ''}
+
+      ${back}
+    `, 'S22', 'bugs');
+
+    return;
+  }
+
+  shell(`
+    <h1>Отказ от выполнения ${esc(bug.code)}</h1>
+
+    <p>
+      После отказа: статус «Открыт», исполнитель не назначен.
+      Проверяющий и план сохраняются.
+    </p>
+
+    <form id="refuse-form" class="form" novalidate>
+      <div class="field refuse-reason">
+        <label for="reason">Причина *</label>
+
+        <textarea
+          id="reason"
+          name="reason"
+          maxlength="2000"
+          required
+          aria-describedby="reason-error"
+        >${esc(draft)}</textarea>
+
+        <p class="field-error" id="reason-error"></p>
+      </div>
+
+      <p class="message" role="alert" tabindex="-1"></p>
+
+      <div class="actions">
+        <button class="btn" type="submit">
+          Подтвердить отказ
+        </button>
+      </div>
+
+      <div class="actions">
+        ${back}
+
+        <button
+          class="btn secondary"
+          type="button"
+          id="reload-refuse"
+          hidden
+        >Загрузить актуальные данные</button>
+      </div>
+    </form>
+  `, 'S22', 'bugs');
+
+  const form = document.querySelector('#refuse-form');
+  const reason = form.elements.namedItem('reason');
+  const submit = form.querySelector('button[type=submit]');
+  const reload = form.querySelector('#reload-refuse');
+
+  const saveDraft = () => {
+    try {
+      sessionStorage.setItem(draftKey, reason.value);
+    } catch {}
+  };
+
+  reason.addEventListener('input', saveDraft);
+
+  reload.addEventListener('click', () => {
+    saveDraft();
+    render();
+  });
+
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+
+    if (submit.disabled) return;
+
+    saveDraft();
+
+    const text = reason.value.trim();
+
+    if (!text || text.length > 2000) {
+      formErrors(new ApiError(400, {
+        message: 'Проверьте причину отказа.',
+        fields: {
+          reason: 'Укажите причину от 1 до 2000 символов'
+        }
+      }), form);
+
+      return;
+    }
+
+    submit.disabled = true;
+    submit.textContent = 'Сохранение…';
+
+    try {
+      await api(`/bugs/${bug.id}/refuse`, {
+        method: 'POST',
+        body: {
+          expectedRevision: bug.revision,
+          reason: text
+        }
+      });
+
+      try {
+        sessionStorage.removeItem(draftKey);
+      } catch {}
+
+      if (version === renderVersion) {
+        location.hash = '#bug/' + bug.id;
+      }
+    } catch (error) {
+      if (version !== renderVersion) return;
+
+      if (error.status === 401) {
+        handleError(error);
+        return;
+      }
+
+      const uncertain = !(error instanceof ApiError) || error.status === 0 || error.status >= 500;
+
+      formErrors(
+        uncertain
+          ? new ApiError(error.status, {
+              message: 'Результат отказа не подтверждён. Причина сохранена; загрузите актуальные данные.'
+            })
+          : error,
+        form
+      );
+
+      submit.textContent = 'Подтвердить отказ';
+
+      if (error.status === 409 || uncertain) {
+        reload.hidden = false;
+      } else {
+        submit.disabled = false;
+      }
+    }
+  });
+}
+
 async function history(bugId, version) {
   const [bug, entries] = await Promise.all([api('/bugs/' + bugId), api('/bugs/' + bugId + '/history')]);
   const project = await api('/projects/' + bug.projectId);
@@ -413,7 +702,10 @@ async function history(bugId, version) {
     CREATED: 'создал баг со статусом «Новый»',
     CONFIRMED: 'подтвердил баг и перевёл его в статус «Открыт»',
     PLAN_UPDATED: 'изменил план',
-    REJECTED: 'отклонил баг'
+    REJECTED: 'отклонил баг',
+    TAKEN: 'взял баг в работу',
+    REFUSED: 'освободил баг и перевёл его в статус «Открыт»',
+    RESUMED: 'продолжил работу над возвращённым багом'
   };
 
   const rows = entries.map(h => `
@@ -447,6 +739,7 @@ async function render(){
       else if (parts[2] === 'confirm') await confirmBug(parts[1], version);
       else if (parts[2] === 'plan') await confirmBug(parts[1], version, true);
       else if (parts[2] === 'reject') await rejectBug(parts[1], version);
+      else if (parts[2] === 'refuse') await refuseBug(parts[1], version);
       else await bugCard(parts[1], version);
     }
     else await projects(version);
