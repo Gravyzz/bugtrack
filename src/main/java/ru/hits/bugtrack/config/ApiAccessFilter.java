@@ -30,8 +30,9 @@ public class ApiAccessFilter extends OncePerRequestFilter {
         try {
             boolean mutation = !Set.of("GET", "HEAD", "OPTIONS").contains(request.getMethod());
             if (mutation && !sameOrigin(request)) throw ApiException.forbidden();
-            boolean login = request.getRequestURI().equals("/api/auth/login") && request.getMethod().equals("POST");
-            if (!login) {
+            boolean publicAuth = request.getMethod().equals("POST")
+                && Set.of("/api/auth/login", "/api/auth/register").contains(request.getRequestURI());
+            if (!publicAuth) {
                 var session = sessions.resolve(sessions.cookieToken(request));
                 request.setAttribute(SessionService.REQUEST_SESSION, session);
                 if (mutation) {

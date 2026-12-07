@@ -6,6 +6,7 @@ const labels = {
   priority: {URGENT:'Срочный',HIGH:'Высокий',NORMAL:'Обычный',LOW:'Низкий'}
 };
 let user = null;
+let registrationNotice = '';
 let selectedProject = null;
 let renderVersion = 0;
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -19,11 +20,12 @@ class ApiError extends Error {
 
 async function api(path, {method='GET', body}={}) {
   let response;
+  const multipart = body instanceof FormData;
   try {
     response = await fetch('/api'+path, {method, credentials:'same-origin', headers:{
-        ...(body !== undefined ? {'Content-Type':'application/json'} : {}),
+        ...(body !== undefined && !multipart ? {'Content-Type':'application/json'} : {}),
         ...(user && method !== 'GET' ? {'X-CSRF-Token':user.csrfToken} : {})
-      }, ...(body !== undefined ? {body:JSON.stringify(body)} : {})});
+      }, ...(body !== undefined ? {body:multipart ? body : JSON.stringify(body)} : {})});
   } catch {
     throw new ApiError(0,{message:method==='POST' && path.includes('/bugs')
           ? 'Связь потеряна. Баг мог сохраниться. Проверьте список перед повторной отправкой.'
@@ -38,7 +40,7 @@ async function api(path, {method='GET', body}={}) {
 function shell(content, screen='', current='') {
   app.setAttribute('aria-busy','false');
   app.innerHTML=`<div class="shell"><header class="header"><a class="brand" href="#projects">BugTrack</a>
-    ${user?`<nav class="nav" aria-label="Основная навигация"><a href="#projects" ${current==='projects'?'aria-current="page"':''}>Мои проекты</a>${selectedProject?`<a href="#project/${selectedProject.id}" ${current==='bugs'?'aria-current="page"':''}>Баги</a>`:''}</nav><div class="account"><span>${esc(user.name)}</span><button type="button" class="logout" id="logout">Выйти</button></div>`:''}
+    ${user?`<nav class="nav" aria-label="Основная навигация"><a href="#projects" ${current==='projects'?'aria-current="page"':''}>Мои проекты</a>${selectedProject?`<a href="#project/${selectedProject.id}" ${current==='bugs'?'aria-current="page"':''}>Баги</a><a href="#project/${selectedProject.id}/settings" ${current==='settings'?'aria-current="page"':''}>Настройки</a>`:''}</nav><div class="account"><span>${esc(user.name)}</span><button type="button" class="logout" id="logout">Выйти</button></div>`:''}
     </header><main id="content" class="content" data-screen="${screen}" tabindex="-1">${content}</main></div>`;
   document.querySelector('#logout')?.addEventListener('click', async event=>{
     if (document.querySelector('#bug-form') && !confirm('Выйти? Черновик формы останется в этом браузере.')) return;
@@ -66,11 +68,11 @@ function showPageError(message) {
   box.textContent=message;
 }
 
-function field(name,label,{type='text',value='',max=200,required=false,rows=false,items=null}={}) {
+function field(name,label,{type='text',value='',max=200,required=false,rows=false,items=null,autocomplete=name==='password'?'current-password':name==='email'?'username':''}={}) {
   const attr=`id="${name}" name="${name}" aria-describedby="${name}-error" ${required?'required':''}`;
   const control=items?`<select ${attr}>${options(items,value)}</select>`:rows
       ?`<textarea ${attr} maxlength="${max}" class="${name==='steps'?'steps':''}">${esc(value)}</textarea>`
-      :`<input ${attr} type="${type}" maxlength="${max}" value="${esc(value)}" ${name==='password'?'autocomplete="current-password"':name==='email'?'autocomplete="username"':''}>`;
+      :`<input ${attr} type="${type}" maxlength="${max}" value="${esc(value)}" ${autocomplete?`autocomplete="${autocomplete}"`:''}>`;
   return `<div class="field"><label for="${name}">${label}${required?' *':''}</label>${control}<p class="field-error" id="${name}-error"></p></div>`;
 }
 
@@ -91,21 +93,134 @@ function login(message='') {
   shell(`<h1>Вход</h1><form id="login-form" class="form" novalidate>
     ${field('email','Email',{type:'email',max:254})}${field('password','Пароль',{type:'password',max:128})}
 
-    <p class="message" role="alert" tabindex="-1">${esc(message)}</p><div class="actions"><button class="btn" type="submit">Войти</button></div></form>`,'S01');
+    ${registrationNotice ? `<p role="status">${esc(registrationNotice)}</p>` : ''}
+    <p class="message" role="alert" tabindex="-1">${esc(message)}</p>
+    <div class="actions"><button class="btn" type="submit">Войти</button><a class="btn secondary" href="#register">Регистрация</a></div></form>`,'S01');
   document.querySelector('#login-form').addEventListener('submit',async event=>{
     event.preventDefault();const form=event.currentTarget,button=form.querySelector('button');button.disabled=true;button.textContent='Вход…';
     try {
       user=await api('/auth/login',{method:'POST',body:{email:form.email.value.trim(),password:form.password.value}});
-      const target = location.hash && location.hash!=='#login' ? location.hash : '#projects';
+      registrationNotice='';
+      const target = location.hash && !['#login','#register'].includes(location.hash) ? location.hash : '#projects';
       location.hash=target; await render();
     }catch(error){formErrors(error,form);button.disabled=false;button.textContent='Войти';}
+  });
+}
+
+function register(version) {
+  registrationNotice='';
+  document.title='Регистрация | BugTrack';
+  shell(`<h1>Регистрация</h1><form id="register-form" class="form" novalidate>
+    ${field('name','Имя',{required:true,max:100,autocomplete:'name'})}
+    ${field('email','Email',{type:'email',required:true,max:254})}
+    ${field('password','Пароль',{type:'password',required:true,max:128,autocomplete:'new-password'})}
+    ${field('repeatPassword','Повтор пароля',{type:'password',required:true,max:128,autocomplete:'new-password'})}
+    <p class="message" role="alert" tabindex="-1"></p>
+    <div class="actions"><button class="btn" type="submit">Создать аккаунт</button><a class="btn secondary" href="#login">Назад</a></div>
+    </form>`,'S02');
+  const form=document.querySelector('#register-form');
+  form.addEventListener('submit',async event=>{
+    event.preventDefault();
+    const {name,email,password,repeatPassword}=Object.fromEntries(new FormData(form));
+    if(!repeatPassword || password!==repeatPassword) {
+      formErrors(new ApiError(400,{message:'Проверьте повтор пароля.',
+        fields:{repeatPassword:repeatPassword?'Пароли не совпадают.':'Повторите пароль.'}}),form);
+      return;
+    }
+    const button=form.querySelector('button[type=submit]');
+    button.disabled=true;
+    try {
+      await api('/auth/register',{method:'POST',body:{name,email:email.trim(),password}});
+      if(version!==renderVersion)return;
+      registrationNotice='Аккаунт создан. Теперь войдите с вашим email и паролем.';
+      location.hash='login';
+    } catch(error) {
+      if(version===renderVersion)formErrors(error,form);
+    } finally {
+      button.disabled=false;
+    }
   });
 }
 
 async function projects(version) {
   const data=await api('/projects'); if(version!==renderVersion)return;
   selectedProject=null;document.title='Мои проекты | BugTrack';
-  shell(`<h1>Мои проекты</h1>${data.length?data.map(p=>`<section class="project" aria-label="${esc(p.name)}"><p>${esc(p.key)} - ${esc(p.name)}</p><p>Участники: ${p.members.map(m=>esc(m.name)+' - '+[...m.roles].sort().map(r=>labels.role[r]).join(', ')).join('; ')}.</p><div class="actions"><a class="btn" href="#project/${p.id}">Открыть ${esc(p.key)}</a></div></section>`).join(''):'<p class="empty">Вы пока не участвуете ни в одном проекте.</p>'}`,'S03','projects');
+  shell(`<h1>Мои проекты</h1><div class="actions"><a class="btn" href="#projects/new">Создать проект</a></div>${data.length?data.map(p=>`<section class="project" aria-label="${esc(p.name)}"><p>${esc(p.key)} - ${esc(p.name)}</p><p>Участники: ${p.members.map(m=>esc(m.name)+' - '+[...m.roles].sort().map(r=>labels.role[r]).join(', ')).join('; ')}.</p><div class="actions"><a class="btn" href="#project/${p.id}">Открыть ${esc(p.key)}</a></div></section>`).join(''):'<p class="empty">Вы пока не участвуете ни в одном проекте.</p>'}`,'S03','projects');
+}
+
+function newProject(version) {
+  selectedProject=null;
+  document.title='Создание проекта | BugTrack';
+  shell(`<h1>Создание проекта</h1><form id="project-form" class="form" novalidate>
+    ${field('name','Название',{required:true,max:120})}
+    ${field('key','Ключ',{required:true,max:10})}
+    ${field('description','Описание',{rows:true,max:10000})}
+    ${field('repository','Ссылка на репозиторий',{type:'url',max:2048})}
+    <p class="message" role="alert" tabindex="-1"></p>
+    <div class="actions"><button class="btn" type="submit">Создать проект</button><a class="btn secondary" href="#projects">Отмена</a></div>
+    </form>`,'S04','projects');
+  submitSetupForm('#project-form','/projects',version,values=>({
+    ...values,key:values.key.trim().toUpperCase()
+  }),project=>{location.hash=`project/${project.id}/settings`;});
+}
+
+async function projectSettings(projectId, version, message='') {
+  const path=`/projects/${projectId}`;
+  const [project,releases]=await Promise.all([api(path),api(path+'/releases')]);
+  if(version!==renderVersion)return;
+  selectedProject=project;
+  document.title=`Настройки ${project.key} | BugTrack`;
+  shell(`<h1>Настройки проекта ${esc(project.key)}</h1>
+    <section><h2>Участники</h2><ul>${project.members.map(member=>
+      `<li>${esc(member.name)} — ${member.roles.map(role=>esc(labels.role[role])).join(', ')}</li>`).join('')}</ul></section>
+    <section><h2>Релизы</h2>
+    ${message?`<p role="status">${esc(message)}</p>`:''}
+    ${releases.length?`<ul>${releases.map(release=>
+      `<li>${esc(release.version)} — ${planDate(release.plannedDate)}, ${release.released?'выпущен':'не выпущен'}
+        </li>`).join('')}</ul>`:
+      '<p class="empty">В проекте пока нет релизов.</p>'}
+    ${project.myRoles.includes('MANAGER')?`<form id="release-form" class="form" novalidate>
+      ${field('version','Номер нового релиза',{required:true,max:40})}
+      ${field('plannedDate','Плановая дата',{type:'date',required:true})}
+      <p class="message" role="alert" tabindex="-1"></p>
+      <div class="actions"><button class="btn" type="submit">Добавить релиз</button></div>
+      </form>`:''}</section>
+    <div class="actions"><a class="btn secondary" href="#project/${projectId}">К багам</a></div>`,'S05','settings');
+  if(project.myRoles.includes('MANAGER')) {
+    submitSetupForm('#release-form',path+'/releases',version,values=>({
+      version:values.version,plannedDate:values.plannedDate||null
+    }),async release=>{
+      try {
+        await projectSettings(projectId,version,`Релиз ${release.version} добавлен.`);
+      } catch(error) {
+        if(version===renderVersion) {
+          document.querySelector('#release-form').reset();
+          if(error.status===401)handleError(error);
+          else showPageError('Релиз добавлен. Обновите страницу, чтобы увидеть его в списке.');
+        }
+      }
+    });
+  }
+}
+
+function submitSetupForm(selector, path, version, payload, onSuccess, method = 'POST') {
+  const form=document.querySelector(selector);
+  form.addEventListener('submit',async event=>{
+    event.preventDefault();
+    const button=form.querySelector('button[type=submit]');
+    button.disabled=true;
+    try {
+      const values=Object.fromEntries(new FormData(form));
+      const result=await api(path,{method,body:payload(values)});
+      if(version===renderVersion)await onSuccess(result);
+    } catch(error) {
+      if(version!==renderVersion)return;
+      if(error.status===401)handleError(error);
+      else formErrors(error,form);
+    } finally {
+      button.disabled=false;
+    }
+  });
 }
 
 async function bugList(projectId, version) {
@@ -729,11 +844,20 @@ function handleError(error){
 
 async function render(){
   const version=++renderVersion;
-  if(!user){login();return;}
   const parts=location.hash.slice(1).split('/');
+  if(!user){
+    if(parts[0]==='register')register(version);
+    else login();
+    return;
+  }
   shell('<p role="status">Загрузка…</p>');
   try{
-    if(parts[0]==='project'&&parts[1]){if(parts[2]==='new')await newBug(parts[1],version);else await bugList(parts[1],version);}
+    if(parts[0]==='project'&&parts[1]){
+      if(parts[2]==='new')await newBug(parts[1],version);
+      else if(parts[2]==='settings')await projectSettings(parts[1],version);
+      else await bugList(parts[1],version);
+    }
+    else if(parts[0]==='projects'&&parts[1]==='new')newProject(version);
     else if (parts[0] === 'bug' && parts[1]) {
       if (parts[2] === 'history') await history(parts[1], version);
       else if (parts[2] === 'confirm') await confirmBug(parts[1], version);

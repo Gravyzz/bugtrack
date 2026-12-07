@@ -14,6 +14,7 @@ import org.springframework.test.web.servlet.*;
 import org.springframework.http.MediaType;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import ru.hits.bugtrack.config.DemoData;
 import ru.hits.bugtrack.dto.ApiDtos.*;
 import ru.hits.bugtrack.dto.ApiDtos.CreateBugRequest;
@@ -50,6 +51,7 @@ class BugtrackIntegrationTest {
     @Autowired BugRepository bugs;
     @Autowired HistoryEntryRepository history;
     @Autowired UserRepository users;
+    @Autowired PasswordEncoder passwords;
     @Autowired UserSessionRepository sessions;
     @Autowired ProjectRepository projects;
     @Autowired BugService bugService;
@@ -57,6 +59,102 @@ class BugtrackIntegrationTest {
     @Autowired ReleaseRepository releases;
     @Autowired JdbcTemplate jdbc;
     @Autowired PlatformTransactionManager transactionManager;
+
+    @Test void registersUserAndAllowsLoginWithNormalizedEmail() throws Exception {
+        String email = UUID.randomUUID() + "@example.org";
+        String password = "Registration2026!";
+        var account = Map.of("name", "  Новый пользователь  ",
+            "email", email.toUpperCase(Locale.ROOT), "password", password);
+
+        mvc.perform(post("/api/auth/register").contentType(MediaType.APPLICATION_JSON)
+            .content(json.writeValueAsString(account)))
+            .andExpect(status().isNoContent());
+
+        var saved = users.findByEmail(email).orElseThrow();
+        assertThat(saved.getName()).isEqualTo("Новый пользователь");
+        assertThat(saved.getPasswordHash()).isNotEqualTo(password);
+        assertThat(passwords.matches(password, saved.getPasswordHash())).isTrue();
+        mvc.perform(get("/api/auth/me").cookie(login(email, password).cookie()))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.email").value(email));
+    }
+
+    @Test void rejectsDuplicateEmailRegardlessOfCase() throws Exception {
+        var account = Map.of("name", "Другой Захар", "email", "ZAKHAR@EXAMPLE.ORG",
+            "password", "Registration2026!");
+
+        mvc.perform(post("/api/auth/register").contentType(MediaType.APPLICATION_JSON)
+            .content(json.writeValueAsString(account)))
+            .andExpect(status().isConflict())
+            .andExpect(jsonPath("$.fields.email").exists());
+        assertThat(users.findByEmail("zakhar@example.org").orElseThrow().getName()).isEqualTo("Захар");
+    }
+
+    @Test void reportsInvalidRegistrationFields() throws Exception {
+        mvc.perform(post("/api/auth/register").contentType(MediaType.APPLICATION_JSON)
+            .content(json.writeValueAsString(Map.of("name", " ", "email", "invalid", "password", "short"))))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.fields.name").exists())
+            .andExpect(jsonPath("$.fields.email").exists())
+            .andExpect(jsonPath("$.fields.password").exists());
+    }
+
+    @Test void createsProjectAndAssignsCreatorAsManager() throws Exception {
+        Login creator = login("zakhar@example.org");
+        String key = "T" + UUID.randomUUID().toString().substring(0, 8).toUpperCase(Locale.ROOT);
+        var project = Map.of("key", key, "name", "Новый проект", "description", "Описание",
+            "repository", "https://example.org/project");
+        String body = json.writeValueAsString(project);
+
+        var response = mvc.perform(post("/api/projects").cookie(creator.cookie()).header("X-CSRF-Token", creator.csrf())
+            .contentType(MediaType.APPLICATION_JSON).content(body))
+            .andExpect(status().isCreated())
+            .andExpect(jsonPath("$.key").value(key))
+            .andExpect(jsonPath("$.myRoles[0]").value("MANAGER"))
+            .andExpect(jsonPath("$.members.length()").value(1))
+            .andExpect(jsonPath("$.members[0].name").value("Захар"))
+            .andReturn().getResponse();
+        String projectId = json.readTree(response.getContentAsString()).get("id").asText();
+        mvc.perform(get("/api/projects/" + projectId).cookie(creator.cookie()))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.myRoles[0]").value("MANAGER"));
+        mvc.perform(post("/api/projects").cookie(creator.cookie()).header("X-CSRF-Token", creator.csrf())
+            .contentType(MediaType.APPLICATION_JSON).content(body))
+            .andExpect(status().isConflict())
+            .andExpect(jsonPath("$.fields.key").exists());
+    }
+
+    @Test void managerAddsReleaseAndDuplicateVersionIsRejected() throws Exception {
+        Login manager = login("zakhar@example.org");
+        String path = "/api/projects/" + DemoData.SHOP_ID + "/releases";
+        String version = "test-" + UUID.randomUUID().toString().substring(0, 12);
+        String body = json.writeValueAsString(Map.of("version", version, "plannedDate", "2099-06-01"));
+
+        mvc.perform(post(path).cookie(manager.cookie()).header("X-CSRF-Token", manager.csrf())
+            .contentType(MediaType.APPLICATION_JSON).content(body))
+            .andExpect(status().isCreated())
+            .andExpect(jsonPath("$.version").value(version))
+            .andExpect(jsonPath("$.plannedDate").value("2099-06-01"))
+            .andExpect(jsonPath("$.released").value(false));
+        mvc.perform(get(path).cookie(manager.cookie()))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$[?(@.version == '" + version + "')]").isNotEmpty());
+        mvc.perform(post(path).cookie(manager.cookie()).header("X-CSRF-Token", manager.csrf())
+            .contentType(MediaType.APPLICATION_JSON).content(body))
+            .andExpect(status().isConflict())
+            .andExpect(jsonPath("$.fields.version").exists());
+    }
+
+    @Test void observerCanReadReleasesButCannotAddOne() throws Exception {
+        Login observer = login("observer@example.org");
+        String path = "/api/projects/" + DemoData.SHOP_ID + "/releases";
+        mvc.perform(get(path).cookie(observer.cookie())).andExpect(status().isOk());
+        mvc.perform(post(path).cookie(observer.cookie()).header("X-CSRF-Token", observer.csrf())
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(json.writeValueAsString(Map.of("version", "observer-release", "plannedDate", "2099-06-01"))))
+            .andExpect(status().isForbidden());
+    }
+
     record Login(Cookie cookie, String csrf) {}
     record WorkFixture(
             UUID projectId,
@@ -171,8 +269,12 @@ class BugtrackIntegrationTest {
         }
     }
     Login login(String email) throws Exception {
+        return login(email, "BugtrackDemo2026!");
+    }
+
+    Login login(String email, String password) throws Exception {
         var response = mvc.perform(post("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
-            .content(json.writeValueAsString(Map.of("email",email,"password","BugtrackDemo2026!"))))
+            .content(json.writeValueAsString(Map.of("email", email, "password", password))))
             .andExpect(status().isOk()).andReturn().getResponse();
         String raw = response.getHeader("Set-Cookie").split(";",2)[0].split("=",2)[1];
         return new Login(new Cookie("BUGTRACK_SESSION", raw), json.readTree(response.getContentAsString()).get("csrfToken").asText());
