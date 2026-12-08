@@ -285,6 +285,46 @@ async function bugList(projectId, version) {
   await load();
 }
 
+function filePicker() {
+  return `<div class="field">
+    <label for="files">Вложения</label>
+    <input id="files" type="file" multiple accept=".png,.jpg,.jpeg,.pdf,.txt,.log" aria-describedby="files-error">
+    <p>До 10 файлов по 20 МиБ, PNG, JPEG, PDF, TXT или LOG.</p>
+    <p class="field-error" id="files-error"></p>
+    <ul id="selected-files"></ul>
+  </div>`;
+}
+
+function bindAttachmentPicker(form) {
+  const input = form.querySelector('#files');
+  const list = form.querySelector('#selected-files');
+  const selected = [];
+  function renderSelection() {
+    list.innerHTML = selected.map((file, index) => `<li>${esc(file.name)}
+      <button type="button" class="btn secondary" data-file-index="${index}">Убрать</button></li>`).join('');
+  }
+  input.addEventListener('change', () => {
+    selected.push(...input.files);
+    input.value = '';
+    renderSelection();
+  });
+  list.addEventListener('click', event => {
+    const button = event.target.closest('[data-file-index]');
+    if (button) {
+      selected.splice(Number(button.dataset.fileIndex), 1);
+      renderSelection();
+    }
+  });
+  return selected;
+}
+
+function attachmentPayload(files, data) {
+  const body = new FormData();
+  if (data) body.append('data', new Blob([JSON.stringify(data)], {type: 'application/json'}));
+  for (const file of files) body.append('files', file);
+  return body;
+}
+
 async function newBug(projectId,version) {
   const project=await api('/projects/'+projectId);if(version!==renderVersion)return;
   if(!project.canCreateBug)throw new ApiError(403,{message:'Для создания бага недостаточно прав.'});
@@ -300,17 +340,26 @@ async function newBug(projectId,version) {
     ${field('environment','Окружение',{value:draft.environment,max:2000})}
     ${field('severity','Серьёзность',{value:draft.severity||'MAJOR',required:true,items:labels.severity})}
     ${field('priority','Приоритет',{value:draft.priority||'NORMAL',required:true,items:labels.priority})}
+    ${filePicker()}
     <p class="message" role="alert" tabindex="-1"></p><div class="actions"><button class="btn" type="submit">Создать</button><a class="btn secondary" id="cancel" href="#project/${projectId}">Отмена</a></div></form>`,'S07','bugs');
   const form=document.querySelector('#bug-form');
+  const files=bindAttachmentPicker(form);
   const saveDraft=()=>{try{sessionStorage.setItem(draftKey,JSON.stringify(Object.fromEntries(new FormData(form))));}catch{}};
   form.addEventListener('input',saveDraft);form.addEventListener('change',saveDraft);
   document.querySelector('#cancel').addEventListener('click',event=>{
-    if([...new FormData(form)].some(([k,v])=>!['severity','priority'].includes(k)&&v.trim())&&!confirm('Отменить создание и удалить черновик?')){event.preventDefault();return;}
+    if((files.length || [...new FormData(form)].some(([k,v])=>!['severity','priority'].includes(k)&&v.trim()))&&!confirm('Отменить создание и удалить черновик?')){event.preventDefault();return;}
     sessionStorage.removeItem(draftKey);
   });
   form.addEventListener('submit',async event=>{
     event.preventDefault();saveDraft();const button=form.querySelector('button[type=submit]');button.disabled=true;button.textContent='Сохранение…';
-    try{const result=await api(`/projects/${projectId}/bugs`,{method:'POST',body:Object.fromEntries(new FormData(form))});sessionStorage.removeItem(draftKey);location.hash=`bug/${result.id}`;}
+    try{
+      const values=Object.fromEntries(new FormData(form));
+      const suffix=files.length ? '/with-attachments' : '';
+      const body=files.length ? attachmentPayload(files, values) : values;
+      const result=await api(`/projects/${projectId}/bugs${suffix}`,{method:'POST',body});
+      sessionStorage.removeItem(draftKey);
+      location.hash=`bug/${result.id}`;
+    }
     catch(error){if(error.status===401){user=null;login('Сеанс завершён. Войдите снова, чтобы продолжить. Черновик сохранён.');}else{formErrors(error,form);document.querySelector('main').dataset.screen='S07E';button.disabled=false;button.textContent='Создать';}}
   });
 }
@@ -438,7 +487,11 @@ function bindWorkflowButtons(bug, version) {
 }
 
 async function bugCard(bugId,version) {
-  const bug=await api('/bugs/'+bugId);const project=await api('/projects/'+bug.projectId);if(version!==renderVersion)return;
+  const bug=await api('/bugs/'+bugId);
+  const [project, attachments] = await Promise.all([
+    api('/projects/'+bug.projectId), api('/bugs/'+bugId+'/attachments')
+  ]);
+  if(version!==renderVersion)return;
   selectedProject=project;document.title=`${bug.code} | BugTrack`;
   const screen = workflowScreen(bug, project);
   shell(`<h1>${esc(bug.code)} ${esc(bug.title)}</h1><p class="status-line"><span>Статус: ${labels.status[bug.status]}</span><span>Приоритет: ${labels.priority[bug.priority]}</span></p>
@@ -449,7 +502,18 @@ async function bugCard(bugId,version) {
     ${bug.relatedBugId
       ? `<p>Исходный баг: <a href="#bug/${esc(bug.relatedBugId)}">${esc(bug.relatedBugCode)}</a></p>` : ''}
     ${bug.fixedReleaseVersion ? `<dl class="details">${detail('Релиз исправления', bug.fixedReleaseVersion)}</dl>` : ''}
+    <section><h2>Вложения</h2>
+      ${attachments.length ? `<ul>${attachments.map(file =>
+        `<li><a href="/api/bugs/${bug.id}/attachments/${file.id}">${esc(file.filename)}</a>
+          (${Math.ceil(file.sizeBytes / 1024)} КиБ)</li>`).join('')}</ul>` : '<p>Вложений нет.</p>'}
+      ${canEditDetails(bug, project) ? `<form id="attachment-form" class="form" novalidate>
+        ${filePicker()}
+        <p class="message" role="alert" tabindex="-1"></p>
+        <button class="btn secondary" type="submit">Прикрепить файлы</button>
+      </form>` : ''}
+    </section>
     <div class="actions">
+      ${canEditDetails(bug, project) ? `<a class="btn secondary" href="#bug/${bug.id}/edit">Изменить описание</a>` : ''}
       ${bug.status === 'CLOSED' && bug.fixedReleasePublished && project.canCreateBug
         ? `<a class="btn" href="#bug/${bug.id}/recurrence">Сообщить о повторении</a>` : ''}
       ${bug.status === 'CLOSED' && bug.fixedReleaseVersion && !bug.fixedReleasePublished
@@ -468,6 +532,34 @@ async function bugCard(bugId,version) {
       <a class="btn secondary" href="#project/${bug.projectId}">К списку</a>
     </div>`, screen, 'bugs');
   bindWorkflowButtons(bug, version);
+  const uploadForm = document.querySelector('#attachment-form');
+  if (uploadForm) {
+    const files = bindAttachmentPicker(uploadForm);
+    submitSetupForm('#attachment-form', `/bugs/${bug.id}/attachments`, version,
+      () => attachmentPayload(files), () => render());
+  }
+}
+
+function canEditDetails(bug, project) {
+  return project.myRoles.includes('MANAGER') || project.myMemberId === bug.authorMemberId;
+}
+
+async function editDescription(bugId, version) {
+  const bug = await api('/bugs/' + bugId);
+  const project = await api('/projects/' + bug.projectId);
+  if (version !== renderVersion) return;
+  if (!canEditDetails(bug, project)) throw new ApiError(403, {message: 'Редактировать описание может автор или руководитель.'});
+
+  document.title = `Описание ${bug.code} | BugTrack`;
+  shell(`<h1>Описание ${esc(bug.code)}</h1><form id="description-form" class="form">
+    ${field('description','Описание',{value:bug.description,required:true,rows:true,max:10000})}
+    <p class="message" role="alert" tabindex="-1"></p>
+    <div class="actions"><button class="btn" type="submit">Сохранить</button>
+    <a class="btn secondary" href="#bug/${bug.id}">Отмена</a></div>
+    </form>`, 'S25', 'bugs');
+  submitSetupForm('#description-form', `/bugs/${bug.id}/description`, version, values => ({
+    description:values.description, expectedRevision:bug.revision
+  }), () => { location.hash = `bug/${bug.id}`; }, 'PATCH');
 }
 
 function canConfirmBug(bug, project) {
@@ -890,6 +982,9 @@ async function history(bugId, version) {
     REOPENED: 'переоткрыл баг',
     RESTORED: 'восстановил отклонённый баг',
     RECURRENCE_REPORTED: 'сообщил о повторном проявлении',
+    DESCRIPTION_EDITED: 'изменил описание',
+    ATTACHMENT_ADDED: 'добавил вложение',
+    COMMENT_ADDED: 'оставил комментарий'
   };
 
   const rows = entries.map(h => `
@@ -903,7 +998,14 @@ async function history(bugId, version) {
 
   shell(`<h1>История ${esc(bug.code)}</h1>
     <ul class="history">${rows}</ul>
+    <form id="comment-form" class="form">
+      ${field('text','Комментарий',{required:true,rows:true,max:5000})}
+      <p class="message" role="alert" tabindex="-1"></p>
+      <button class="btn" type="submit">Добавить комментарий</button>
+    </form>
     <a class="btn secondary" href="#bug/${bugId}">К карточке</a>`, 'S25', 'bugs');
+  submitSetupForm('#comment-form', `/bugs/${bugId}/comments`, version,
+    values => ({text:values.text}), () => render());
 }
 
 function handleError(error){
@@ -930,6 +1032,7 @@ async function render(){
     else if(parts[0]==='projects'&&parts[1]==='new')newProject(version);
     else if (parts[0] === 'bug' && parts[1]) {
       if (parts[2] === 'history') await history(parts[1], version);
+      else if (parts[2] === 'edit') await editDescription(parts[1], version);
       else if (parts[2] === 'confirm') await confirmBug(parts[1], version);
       else if (parts[2] === 'plan') await confirmBug(parts[1], version, true);
       else if (parts[2] === 'reject') await rejectBug(parts[1], version);

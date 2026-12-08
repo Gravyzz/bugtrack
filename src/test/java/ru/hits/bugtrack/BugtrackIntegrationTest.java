@@ -12,6 +12,7 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.*;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -23,6 +24,7 @@ import ru.hits.bugtrack.repository.*;
 import ru.hits.bugtrack.service.ApiException;
 import ru.hits.bugtrack.service.BugService;
 
+import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -744,5 +746,80 @@ class BugtrackIntegrationTest {
 
     private void markClosed(UUID bugId, UUID releaseId) {
         jdbc.update("update bugs set status = 'CLOSED', resolution = 'FIXED', fixed_release_id = ? where id = ?", releaseId, bugId);
+    }
+
+    @Test void createsBugWithAttachmentAndOnlyLetsProjectMembersDownload() throws Exception {
+        Login manager = login("zakhar@example.org");
+        var fields = new MockMultipartFile("data", "", "application/json",
+            draft("Баг с вложением").getBytes(StandardCharsets.UTF_8));
+        byte[] payload = "Диагностика".getBytes(StandardCharsets.UTF_8);
+        var file = new MockMultipartFile("files", "report.log", "text/plain", payload);
+        String path = "/api/projects/" + DemoData.SHOP_ID + "/bugs/with-attachments";
+
+        var response = mvc.perform(multipart(path).file(fields).file(file)
+            .cookie(manager.cookie()).header("X-CSRF-Token", manager.csrf()))
+            .andExpect(status().isCreated()).andReturn().getResponse();
+        String bugId = json.readTree(response.getContentAsString()).get("id").asText();
+        String attachments = "/api/bugs/" + bugId + "/attachments";
+
+        Login observer = login("observer@example.org");
+        var listed = mvc.perform(get(attachments).cookie(observer.cookie()))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$[0].filename").value("report.log")).andReturn().getResponse();
+        String attachmentId = json.readTree(listed.getContentAsString()).get(0).get("id").asText();
+        mvc.perform(get(attachments + "/" + attachmentId).cookie(observer.cookie()))
+            .andExpect(status().isOk()).andExpect(header().string("Content-Disposition",
+                org.hamcrest.Matchers.startsWith("attachment"))).andExpect(content().bytes(payload));
+
+        BugView privateBug = openWorkBug(workFixture(), null);
+        mvc.perform(get("/api/bugs/" + privateBug.id() + "/attachments/" + attachmentId).cookie(observer.cookie()))
+            .andExpect(status().isNotFound());
+        mvc.perform(get(attachments + "/" + attachmentId))
+            .andExpect(status().isUnauthorized());
+
+        String outsiderEmail = UUID.randomUUID() + "@example.org";
+        String outsiderPassword = "Outsider2026!";
+        mvc.perform(post("/api/auth/register").contentType(MediaType.APPLICATION_JSON)
+            .content(json.writeValueAsString(new RegisterRequest("Внешний пользователь", outsiderEmail, outsiderPassword))))
+            .andExpect(status().isNoContent());
+        Login outsider = login(outsiderEmail, outsiderPassword);
+        mvc.perform(get(attachments + "/" + attachmentId).cookie(outsider.cookie()))
+            .andExpect(status().isNotFound());
+    }
+
+    @Test void rejectsInvalidAttachmentWithoutSavingBug() throws Exception {
+        Login manager = login("zakhar@example.org");
+        long before = bugs.count();
+        var fields = new MockMultipartFile("data", "", "application/json",
+            draft("Баг с неверным файлом").getBytes(StandardCharsets.UTF_8));
+        var invalid = new MockMultipartFile("files", "not-an-image.png", "image/png",
+            "Обычный текст".getBytes(StandardCharsets.UTF_8));
+        mvc.perform(multipart("/api/projects/" + DemoData.SHOP_ID + "/bugs/with-attachments").file(fields).file(invalid)
+            .cookie(manager.cookie()).header("X-CSRF-Token", manager.csrf()))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("$.fields.files").exists());
+        assertThat(bugs.count()).isEqualTo(before);
+    }
+
+    @Test void observesAndCommentsButCannotEditBugDescription() throws Exception {
+        Login author = login("ivan@example.org");
+        Login observer = login("observer@example.org");
+        var bug = create(author, "Баг для обсуждения");
+        String path = "/api/bugs/" + bug.get("id").asText();
+        String edit = json.writeValueAsString(new EditBugDescriptionRequest(bug.get("revision").asLong(), "Новое описание"));
+
+        mvc.perform(patch(path + "/description").cookie(observer.cookie()).header("X-CSRF-Token", observer.csrf())
+            .contentType(MediaType.APPLICATION_JSON).content(edit)).andExpect(status().isForbidden());
+        mvc.perform(patch(path + "/description").cookie(author.cookie()).header("X-CSRF-Token", author.csrf())
+            .contentType(MediaType.APPLICATION_JSON).content(edit))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.description").value("Новое описание"));
+        mvc.perform(patch(path + "/description").cookie(author.cookie()).header("X-CSRF-Token", author.csrf())
+            .contentType(MediaType.APPLICATION_JSON).content(edit)).andExpect(status().isConflict());
+        mvc.perform(post(path + "/comments").cookie(observer.cookie()).header("X-CSRF-Token", observer.csrf())
+            .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(new AddBugCommentRequest("Нашёл пример"))))
+            .andExpect(status().isNoContent());
+        mvc.perform(get(path + "/history").cookie(author.cookie()))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$[?(@.action == 'DESCRIPTION_EDITED' && @.after == 'Новое описание')]").isNotEmpty())
+            .andExpect(jsonPath("$[?(@.action == 'COMMENT_ADDED' && @.comment == 'Нашёл пример')]").isNotEmpty());
     }
 }

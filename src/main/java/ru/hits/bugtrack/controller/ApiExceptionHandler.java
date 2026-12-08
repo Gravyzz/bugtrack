@@ -36,6 +36,18 @@ public class ApiExceptionHandler {
         return ResponseEntity.status(404).body(new ApiError("NOT_FOUND", "Страница не найдена.", Map.of()));
     }
 
+    @ExceptionHandler(org.springframework.web.multipart.MaxUploadSizeExceededException.class)
+    ResponseEntity<ApiError> uploadTooLarge() {
+        String message = "Разрешено до 10 вложений по 20 МиБ.";
+        return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE)
+            .body(new ApiError("VALIDATION", message, Map.of("files", message)));
+    }
+
+    @ExceptionHandler(org.springframework.web.multipart.support.MissingServletRequestPartException.class)
+    ResponseEntity<ApiError> missingPart(org.springframework.web.multipart.support.MissingServletRequestPartException error) {
+        return api(ApiException.validation(error.getRequestPartName(), "Заполните обязательную часть формы."));
+    }
+
     @ExceptionHandler(Exception.class)
     ResponseEntity<ApiError> unexpected(Exception e) {
         log.error("Ошибка обработки запроса", e);
