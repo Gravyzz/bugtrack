@@ -6,6 +6,7 @@ const labels = {
   priority: {URGENT:'Срочный',HIGH:'Высокий',NORMAL:'Обычный',LOW:'Низкий'}
 };
 let user = null;
+let registrationNotice = '';
 let selectedProject = null;
 let renderVersion = 0;
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -19,11 +20,12 @@ class ApiError extends Error {
 
 async function api(path, {method='GET', body}={}) {
   let response;
+  const multipart = body instanceof FormData;
   try {
     response = await fetch('/api'+path, {method, credentials:'same-origin', headers:{
-        ...(body !== undefined ? {'Content-Type':'application/json'} : {}),
+        ...(body !== undefined && !multipart ? {'Content-Type':'application/json'} : {}),
         ...(user && method !== 'GET' ? {'X-CSRF-Token':user.csrfToken} : {})
-      }, ...(body !== undefined ? {body:JSON.stringify(body)} : {})});
+      }, ...(body !== undefined ? {body:multipart ? body : JSON.stringify(body)} : {})});
   } catch {
     throw new ApiError(0,{message:method==='POST' && path.includes('/bugs')
           ? 'Связь потеряна. Баг мог сохраниться. Проверьте список перед повторной отправкой.'
@@ -38,7 +40,7 @@ async function api(path, {method='GET', body}={}) {
 function shell(content, screen='', current='') {
   app.setAttribute('aria-busy','false');
   app.innerHTML=`<div class="shell"><header class="header"><a class="brand" href="#projects">BugTrack</a>
-    ${user?`<nav class="nav" aria-label="Основная навигация"><a href="#projects" ${current==='projects'?'aria-current="page"':''}>Мои проекты</a>${selectedProject?`<a href="#project/${selectedProject.id}" ${current==='bugs'?'aria-current="page"':''}>Баги</a>`:''}${selectedProject?.myRoles.includes('MANAGER')?`<a href="#project/${selectedProject.id}/settings" ${current==='settings'?'aria-current="page"':''}>Настройки</a>`:''}</nav><div class="account"><span>${esc(user.name)}</span><button type="button" class="logout" id="logout">Выйти</button></div>`:''}
+    ${user?`<nav class="nav" aria-label="Основная навигация"><a href="#projects" ${current==='projects'?'aria-current="page"':''}>Мои проекты</a>${selectedProject?`<a href="#project/${selectedProject.id}" ${current==='bugs'?'aria-current="page"':''}>Баги</a><a href="#project/${selectedProject.id}/settings" ${current==='settings'?'aria-current="page"':''}>Настройки</a>`:''}</nav><div class="account"><span>${esc(user.name)}</span><button type="button" class="logout" id="logout">Выйти</button></div>`:''}
     </header><main id="content" class="content" data-screen="${screen}" tabindex="-1">${content}</main></div>`;
   document.querySelector('#logout')?.addEventListener('click', async event=>{
     if (document.querySelector('#bug-form') && !confirm('Выйти? Черновик формы останется в этом браузере.')) return;
@@ -66,11 +68,11 @@ function showPageError(message) {
   box.textContent=message;
 }
 
-function field(name,label,{type='text',value='',max=200,required=false,rows=false,items=null}={}) {
+function field(name,label,{type='text',value='',max=200,required=false,rows=false,items=null,autocomplete=name==='password'?'current-password':name==='email'?'username':''}={}) {
   const attr=`id="${name}" name="${name}" aria-describedby="${name}-error" ${required?'required':''}`;
   const control=items?`<select ${attr}>${options(items,value)}</select>`:rows
       ?`<textarea ${attr} maxlength="${max}" class="${name==='steps'?'steps':''}">${esc(value)}</textarea>`
-      :`<input ${attr} type="${type}" maxlength="${max}" value="${esc(value)}" ${name==='password'?'autocomplete="current-password"':name==='email'?'autocomplete="username"':''}>`;
+      :`<input ${attr} type="${type}" maxlength="${max}" value="${esc(value)}" ${autocomplete?`autocomplete="${autocomplete}"`:''}>`;
   return `<div class="field"><label for="${name}">${label}${required?' *':''}</label>${control}<p class="field-error" id="${name}-error"></p></div>`;
 }
 
@@ -91,21 +93,176 @@ function login(message='') {
   shell(`<h1>Вход</h1><form id="login-form" class="form" novalidate>
     ${field('email','Email',{type:'email',max:254})}${field('password','Пароль',{type:'password',max:128})}
 
-    <p class="message" role="alert" tabindex="-1">${esc(message)}</p><div class="actions"><button class="btn" type="submit">Войти</button></div></form>`,'S01');
+    ${registrationNotice ? `<p role="status">${esc(registrationNotice)}</p>` : ''}
+    <p class="message" role="alert" tabindex="-1">${esc(message)}</p>
+    <div class="actions"><button class="btn" type="submit">Войти</button><a class="btn secondary" href="#register">Регистрация</a></div></form>`,'S01');
   document.querySelector('#login-form').addEventListener('submit',async event=>{
     event.preventDefault();const form=event.currentTarget,button=form.querySelector('button');button.disabled=true;button.textContent='Вход…';
     try {
       user=await api('/auth/login',{method:'POST',body:{email:form.email.value.trim(),password:form.password.value}});
-      const target = location.hash && location.hash!=='#login' ? location.hash : '#projects';
+      registrationNotice='';
+      const target = location.hash && !['#login','#register'].includes(location.hash) ? location.hash : '#projects';
       location.hash=target; await render();
     }catch(error){formErrors(error,form);button.disabled=false;button.textContent='Войти';}
+  });
+}
+
+function register(version) {
+  registrationNotice='';
+  document.title='Регистрация | BugTrack';
+  shell(`<h1>Регистрация</h1><form id="register-form" class="form" novalidate>
+    ${field('name','Имя',{required:true,max:100,autocomplete:'name'})}
+    ${field('email','Email',{type:'email',required:true,max:254})}
+    ${field('password','Пароль',{type:'password',required:true,max:128,autocomplete:'new-password'})}
+    ${field('repeatPassword','Повтор пароля',{type:'password',required:true,max:128,autocomplete:'new-password'})}
+    <p class="message" role="alert" tabindex="-1"></p>
+    <div class="actions"><button class="btn" type="submit">Создать аккаунт</button><a class="btn secondary" href="#login">Назад</a></div>
+    </form>`,'S02');
+  const form=document.querySelector('#register-form');
+  form.addEventListener('submit',async event=>{
+    event.preventDefault();
+    const {name,email,password,repeatPassword}=Object.fromEntries(new FormData(form));
+    if(!repeatPassword || password!==repeatPassword) {
+      formErrors(new ApiError(400,{message:'Проверьте повтор пароля.',
+        fields:{repeatPassword:repeatPassword?'Пароли не совпадают.':'Повторите пароль.'}}),form);
+      return;
+    }
+    const button=form.querySelector('button[type=submit]');
+    button.disabled=true;
+    try {
+      await api('/auth/register',{method:'POST',body:{name,email:email.trim(),password}});
+      if(version!==renderVersion)return;
+      registrationNotice='Аккаунт создан. Теперь войдите с вашим email и паролем.';
+      location.hash='login';
+    } catch(error) {
+      if(version===renderVersion)formErrors(error,form);
+    } finally {
+      button.disabled=false;
+    }
   });
 }
 
 async function projects(version) {
   const data=await api('/projects'); if(version!==renderVersion)return;
   selectedProject=null;document.title='Мои проекты | BugTrack';
-  shell(`<h1>Мои проекты</h1>${data.length?data.map(p=>`<section class="project" aria-label="${esc(p.name)}"><p>${esc(p.key)} - ${esc(p.name)}</p><p>Участники: ${p.members.map(m=>esc(m.name)+' - '+[...m.roles].sort().map(r=>labels.role[r]).join(', ')).join('; ')}.</p><div class="actions"><a class="btn" href="#project/${p.id}">Открыть ${esc(p.key)}</a></div></section>`).join(''):'<p class="empty">Вы пока не участвуете ни в одном проекте.</p>'}`,'S03','projects');
+  shell(`<h1>Мои проекты</h1><div class="actions"><a class="btn" href="#projects/new">Создать проект</a></div>${data.length?data.map(p=>`<section class="project" aria-label="${esc(p.name)}"><p>${esc(p.key)} - ${esc(p.name)}</p><p>Участники: ${p.members.map(m=>esc(m.name)+' - '+[...m.roles].sort().map(r=>labels.role[r]).join(', ')).join('; ')}.</p><div class="actions"><a class="btn" href="#project/${p.id}">Открыть ${esc(p.key)}</a></div></section>`).join(''):'<p class="empty">Вы пока не участвуете ни в одном проекте.</p>'}`,'S03','projects');
+}
+
+function newProject(version) {
+  selectedProject=null;
+  document.title='Создание проекта | BugTrack';
+  shell(`<h1>Создание проекта</h1><form id="project-form" class="form" novalidate>
+    ${field('name','Название',{required:true,max:120})}
+    ${field('key','Ключ',{required:true,max:10})}
+    ${field('description','Описание',{rows:true,max:10000})}
+    ${field('repository','Ссылка на репозиторий',{type:'url',max:2048})}
+    <p class="message" role="alert" tabindex="-1"></p>
+    <div class="actions"><button class="btn" type="submit">Создать проект</button><a class="btn secondary" href="#projects">Отмена</a></div>
+    </form>`,'S04','projects');
+  submitSetupForm('#project-form','/projects',version,values=>({
+    ...values,key:values.key.trim().toUpperCase()
+  }),project=>{location.hash=`project/${project.id}/settings`;});
+}
+
+async function projectSettings(projectId, version, message='') {
+  const path=`/projects/${projectId}`;
+  const [project,releases]=await Promise.all([api(path),api(path+'/releases')]);
+  if(version!==renderVersion)return;
+  selectedProject=project;
+  document.title=`Настройки ${project.key} | BugTrack`;
+  shell(`<h1>Настройки проекта ${esc(project.key)}</h1>
+    <section><h2>Участники</h2><ul>${project.members.map(member=>
+      `<li>${esc(member.name)} — ${member.roles.map(role=>esc(labels.role[role])).join(', ')}</li>`).join('')}</ul></section>
+    ${project.myRoles.includes('MANAGER') ? `
+      <div class="actions">
+        <a class="btn" href="#project/${projectId}/invite">Пригласить участника</a>
+        <a class="btn secondary" href="#project/${projectId}/remove-member">Исключить участника</a>
+        <a class="btn secondary" href="#project/${projectId}/member-roles">Изменить роли</a>
+      </div>
+    ` : ''}
+    <section><h2>Релизы</h2>
+    ${message?`<p role="status">${esc(message)}</p>`:''}
+    ${releases.length?`<ul>${releases.map(release=>
+      `<li>${esc(release.version)} — ${planDate(release.plannedDate)}, ${release.released?'выпущен':'не выпущен'}
+        ${!release.released && project.myRoles.includes('MANAGER')
+          ? `<a href="#project/${projectId}/publish/${release.id}">Выпустить</a>` : ''}</li>`).join('')}</ul>`:
+      '<p class="empty">В проекте пока нет релизов.</p>'}
+    ${project.myRoles.includes('MANAGER')?`<form id="release-form" class="form" novalidate>
+      ${field('version','Номер нового релиза',{required:true,max:40})}
+      ${field('plannedDate','Плановая дата',{type:'date',required:true})}
+      <p class="message" role="alert" tabindex="-1"></p>
+      <div class="actions"><button class="btn" type="submit">Добавить релиз</button></div>
+      </form>`:''}</section>
+    <div class="actions"><a class="btn secondary" href="#project/${projectId}">К багам</a></div>`,'S05','settings');
+  if(project.myRoles.includes('MANAGER')) {
+    submitSetupForm('#release-form',path+'/releases',version,values=>({
+      version:values.version,plannedDate:values.plannedDate||null
+    }),async release=>{
+      try {
+        await projectSettings(projectId,version,`Релиз ${release.version} добавлен.`);
+      } catch(error) {
+        if(version===renderVersion) {
+          document.querySelector('#release-form').reset();
+          if(error.status===401)handleError(error);
+          else showPageError('Релиз добавлен. Обновите страницу, чтобы увидеть его в списке.');
+        }
+      }
+    });
+  }
+}
+
+async function publishRelease(projectId, releaseId, version) {
+  const path = `/projects/${projectId}/releases/${releaseId}`;
+  const [preview, releases] = await Promise.all([api(path + '/preview'), api(`/projects/${projectId}/releases`)]);
+  if (version !== renderVersion) return;
+  const back = `<a class="btn secondary" href="#project/${projectId}/settings">К релизам</a>`;
+  if (preview.release.released) {
+    shell(`<h1>Релиз уже выпущен</h1>${back}`, 'S21', 'settings');
+    return;
+  }
+  document.title = `Выпуск ${preview.release.version} | BugTrack`;
+  const targets = {'': 'Выберите релиз'};
+  const today = new Intl.DateTimeFormat('sv-SE', {timeZone: 'Europe/Moscow', dateStyle: 'short'}).format(new Date());
+  for (const release of releases) {
+    if (!release.released && release.id !== releaseId && release.plannedDate >= today) {
+      targets[release.id] = `${release.version} — ${planDate(release.plannedDate)}`;
+    }
+  }
+  const hasRemaining = preview.remaining.length > 0;
+  shell(`<h1>Выпуск релиза ${esc(preview.release.version)}</h1>
+    ${hasRemaining ? `<p>Незавершённые баги</p><ul>${preview.remaining.map(bug =>
+      `<li><a href="#bug/${bug.id}">${esc(bug.code)}</a> — ${esc(bug.title)}</li>`).join('')}</ul>`
+      : '<p>Незавершённых багов нет.</p>'}
+    <form id="publish-form" class="form">
+      ${hasRemaining ? field('nextReleaseId', 'Перенести баги в релиз', {required: true, items: targets}) : ''}
+      ${hasRemaining && Object.keys(targets).length === 1 ? '<p>Сначала добавьте следующий релиз в настройках проекта.</p>' : ''}
+      <p class="message" role="alert" tabindex="-1"></p>
+      <div class="actions"><button class="btn" type="submit">Подтвердить выпуск</button>${back}</div>
+    </form>`, 'S21', 'settings');
+  const expectedRevisions = Object.fromEntries(preview.remaining.map(bug => [bug.id, bug.revision]));
+  submitSetupForm('#publish-form', path + '/publish', version, values => ({
+    nextReleaseId: values.nextReleaseId || null, expectedRevisions
+  }), () => { location.hash = `project/${projectId}/settings`; });
+}
+
+function submitSetupForm(selector, path, version, payload, onSuccess, method = 'POST') {
+  const form=document.querySelector(selector);
+  form.addEventListener('submit',async event=>{
+    event.preventDefault();
+    const button=form.querySelector('button[type=submit]');
+    button.disabled=true;
+    try {
+      const values=Object.fromEntries(new FormData(form));
+      const result=await api(path,{method,body:payload(values)});
+      if(version===renderVersion)await onSuccess(result);
+    } catch(error) {
+      if(version!==renderVersion)return;
+      if(error.status===401)handleError(error);
+      else formErrors(error,form);
+    } finally {
+      button.disabled=false;
+    }
+  });
 }
 
 async function bugList(projectId, version) {
@@ -135,6 +292,46 @@ async function bugList(projectId, version) {
   await load();
 }
 
+function filePicker() {
+  return `<div class="field">
+    <label for="files">Вложения</label>
+    <input id="files" type="file" multiple accept=".png,.jpg,.jpeg,.pdf,.txt,.log" aria-describedby="files-error">
+    <p>До 10 файлов по 20 МиБ, PNG, JPEG, PDF, TXT или LOG.</p>
+    <p class="field-error" id="files-error"></p>
+    <ul id="selected-files"></ul>
+  </div>`;
+}
+
+function bindAttachmentPicker(form) {
+  const input = form.querySelector('#files');
+  const list = form.querySelector('#selected-files');
+  const selected = [];
+  function renderSelection() {
+    list.innerHTML = selected.map((file, index) => `<li>${esc(file.name)}
+      <button type="button" class="btn secondary" data-file-index="${index}">Убрать</button></li>`).join('');
+  }
+  input.addEventListener('change', () => {
+    selected.push(...input.files);
+    input.value = '';
+    renderSelection();
+  });
+  list.addEventListener('click', event => {
+    const button = event.target.closest('[data-file-index]');
+    if (button) {
+      selected.splice(Number(button.dataset.fileIndex), 1);
+      renderSelection();
+    }
+  });
+  return selected;
+}
+
+function attachmentPayload(files, data) {
+  const body = new FormData();
+  if (data) body.append('data', new Blob([JSON.stringify(data)], {type: 'application/json'}));
+  for (const file of files) body.append('files', file);
+  return body;
+}
+
 async function newBug(projectId,version) {
   const project=await api('/projects/'+projectId);if(version!==renderVersion)return;
   if(!project.canCreateBug)throw new ApiError(403,{message:'Для создания бага недостаточно прав.'});
@@ -150,17 +347,26 @@ async function newBug(projectId,version) {
     ${field('environment','Окружение',{value:draft.environment,max:2000})}
     ${field('severity','Серьёзность',{value:draft.severity||'MAJOR',required:true,items:labels.severity})}
     ${field('priority','Приоритет',{value:draft.priority||'NORMAL',required:true,items:labels.priority})}
+    ${filePicker()}
     <p class="message" role="alert" tabindex="-1"></p><div class="actions"><button class="btn" type="submit">Создать</button><a class="btn secondary" id="cancel" href="#project/${projectId}">Отмена</a></div></form>`,'S07','bugs');
   const form=document.querySelector('#bug-form');
+  const files=bindAttachmentPicker(form);
   const saveDraft=()=>{try{sessionStorage.setItem(draftKey,JSON.stringify(Object.fromEntries(new FormData(form))));}catch{}};
   form.addEventListener('input',saveDraft);form.addEventListener('change',saveDraft);
   document.querySelector('#cancel').addEventListener('click',event=>{
-    if([...new FormData(form)].some(([k,v])=>!['severity','priority'].includes(k)&&v.trim())&&!confirm('Отменить создание и удалить черновик?')){event.preventDefault();return;}
+    if((files.length || [...new FormData(form)].some(([k,v])=>!['severity','priority'].includes(k)&&v.trim()))&&!confirm('Отменить создание и удалить черновик?')){event.preventDefault();return;}
     sessionStorage.removeItem(draftKey);
   });
   form.addEventListener('submit',async event=>{
     event.preventDefault();saveDraft();const button=form.querySelector('button[type=submit]');button.disabled=true;button.textContent='Сохранение…';
-    try{const result=await api(`/projects/${projectId}/bugs`,{method:'POST',body:Object.fromEntries(new FormData(form))});sessionStorage.removeItem(draftKey);location.hash=`bug/${result.id}`;}
+    try{
+      const values=Object.fromEntries(new FormData(form));
+      const suffix=files.length ? '/with-attachments' : '';
+      const body=files.length ? attachmentPayload(files, values) : values;
+      const result=await api(`/projects/${projectId}/bugs${suffix}`,{method:'POST',body});
+      sessionStorage.removeItem(draftKey);
+      location.hash=`bug/${result.id}`;
+    }
     catch(error){if(error.status===401){user=null;login('Сеанс завершён. Войдите снова, чтобы продолжить. Черновик сохранён.');}else{formErrors(error,form);document.querySelector('main').dataset.screen='S07E';button.disabled=false;button.textContent='Создать';}}
   });
 }
@@ -430,7 +636,11 @@ function bindWorkflowButtons(bug, version) {
 }
 
 async function bugCard(bugId,version) {
-  const bug=await api('/bugs/'+bugId);const project=await api('/projects/'+bug.projectId);if(version!==renderVersion)return;
+  const bug=await api('/bugs/'+bugId);
+  const [project, attachments] = await Promise.all([
+    api('/projects/'+bug.projectId), api('/bugs/'+bugId+'/attachments')
+  ]);
+  if(version!==renderVersion)return;
   selectedProject=project;document.title=`${bug.code} | BugTrack`;
   const screen = workflowScreen(bug, project);
   const fixes = await api('/bugs/' + bugId + '/fixes');
@@ -440,10 +650,29 @@ async function bugCard(bugId,version) {
     <dl class="details">${detail('Автор',bug.author)}${detail('Серьёзность',labels.severity[bug.severity])}${detail('Исполнитель',bug.assignee || 'Не назначен')}${detail('Проверяющий',bug.reviewer||'Не назначен')}${detail('Целевой релиз',bug.targetReleaseVersion || 'Не выбран')}${detail('Дедлайн',planDate(bug.deadline))}${bug.targetReleaseId ? detail('Мешает выпуску', bug.blocksRelease ? 'Да' : 'Нет') + detail('Основание', bug.basis) : ''}${detail('Создан (Москва)',date(bug.createdAt))}</dl></div>
     ${bug.status === 'REJECTED'
       ? `<dl class="details">${detail('Резолюция', rejectionLabels[bug.resolution])}</dl>` : ''}
-    ${bug.status === 'REJECTED' && bug.relatedBugId
+    ${bug.relatedBugId
       ? `<p>Исходный баг: <a href="#bug/${esc(bug.relatedBugId)}">${esc(bug.relatedBugCode)}</a></p>` : ''}
+    ${bug.fixedReleaseVersion ? `<dl class="details">${detail('Релиз исправления', bug.fixedReleaseVersion)}</dl>` : ''}
+    <section><h2>Вложения</h2>
+      ${attachments.length ? `<ul>${attachments.map(file =>
+        `<li><a href="/api/bugs/${bug.id}/attachments/${file.id}">${esc(file.filename)}</a>
+          (${Math.ceil(file.sizeBytes / 1024)} КиБ)</li>`).join('')}</ul>` : '<p>Вложений нет.</p>'}
+      ${canEditDetails(bug, project) ? `<form id="attachment-form" class="form" novalidate>
+        ${filePicker()}
+        <p class="message" role="alert" tabindex="-1"></p>
+        <button class="btn secondary" type="submit">Прикрепить файлы</button>
+      </form>` : ''}
+    </section>
     ${fixesSection(fixes, bug)}
     <div class="actions">
+      ${canEditDetails(bug, project) ? `<a class="btn secondary" href="#bug/${bug.id}/edit">Изменить описание</a>` : ''}
+      ${bug.status === 'CLOSED' && bug.fixedReleasePublished && project.canCreateBug
+        ? `<a class="btn" href="#bug/${bug.id}/recurrence">Сообщить о повторении</a>` : ''}
+      ${bug.status === 'CLOSED' && bug.fixedReleaseVersion && !bug.fixedReleasePublished
+        && project.myRoles.some(role => ['MANAGER', 'TESTER'].includes(role))
+        ? `<a class="btn" href="#bug/${bug.id}/reopen">Переоткрыть</a>` : ''}
+      ${bug.status === 'REJECTED' && project.myRoles.includes('MANAGER')
+        ? `<a class="btn" href="#bug/${bug.id}/restore">Восстановить</a>` : ''}
       ${canSubmitFix(bug, project)
         ? `<a class="btn" href="#bug/${bug.id}/submit">Передать исправление</a>` : ''}
       ${workflowButtons(bug, project)}
@@ -457,6 +686,34 @@ async function bugCard(bugId,version) {
       <a class="btn secondary" href="#project/${bug.projectId}">К списку</a>
     </div>`, screen, 'bugs');
   bindWorkflowButtons(bug, version);
+  const uploadForm = document.querySelector('#attachment-form');
+  if (uploadForm) {
+    const files = bindAttachmentPicker(uploadForm);
+    submitSetupForm('#attachment-form', `/bugs/${bug.id}/attachments`, version,
+      () => attachmentPayload(files), () => render());
+  }
+}
+
+function canEditDetails(bug, project) {
+  return project.myRoles.includes('MANAGER') || project.myMemberId === bug.authorMemberId;
+}
+
+async function editDescription(bugId, version) {
+  const bug = await api('/bugs/' + bugId);
+  const project = await api('/projects/' + bug.projectId);
+  if (version !== renderVersion) return;
+  if (!canEditDetails(bug, project)) throw new ApiError(403, {message: 'Редактировать описание может автор или руководитель.'});
+
+  document.title = `Описание ${bug.code} | BugTrack`;
+  shell(`<h1>Описание ${esc(bug.code)}</h1><form id="description-form" class="form">
+    ${field('description','Описание',{value:bug.description,required:true,rows:true,max:10000})}
+    <p class="message" role="alert" tabindex="-1"></p>
+    <div class="actions"><button class="btn" type="submit">Сохранить</button>
+    <a class="btn secondary" href="#bug/${bug.id}">Отмена</a></div>
+    </form>`, 'S25', 'bugs');
+  submitSetupForm('#description-form', `/bugs/${bug.id}/description`, version, values => ({
+    description:values.description, expectedRevision:bug.revision
+  }), () => { location.hash = `bug/${bug.id}`; }, 'PATCH');
 }
 
 function canConfirmBug(bug, project) {
@@ -468,16 +725,35 @@ function canEditPlan(bug, project) {
       ['OPEN', 'IN_PROGRESS', 'RETURNED'].includes(bug.status);
 }
 
-async function confirmBug(bugId, version, editing = false) {
+async function repeatBug(bugId, version, recurrence) {
+  const bug = await api('/bugs/' + bugId);
+  if (version !== renderVersion) return;
+  const title = recurrence ? 'Повторное проявление' : 'Переоткрытие бага';
+  const action = recurrence ? 'recurrence' : 'reopen';
+  document.title = `${title} ${bug.code} | BugTrack`;
+  shell(`<h1>${title} ${esc(bug.code)}</h1><form id="repeat-form" class="form">
+    ${field('reason','Причина',{required:true,rows:true,max:2000})}
+    <p class="message" role="alert" tabindex="-1"></p>
+    <div class="actions"><button class="btn" type="submit">Сохранить</button>
+    <a class="btn secondary" href="#bug/${bug.id}">Отмена</a></div></form>`, 'S23', 'bugs');
+  submitSetupForm('#repeat-form', `/bugs/${bugId}/${action}`, version, values => ({
+    reason: values.reason, expectedRevision: bug.revision
+  }), result => {
+    location.hash = `bug/${result.id}`;
+  });
+}
+
+async function confirmBug(bugId, version, editing = false, restoring = false) {
   const bug = await api('/bugs/' + bugId);
   const project = await api('/projects/' + bug.projectId);
   if (version !== renderVersion) return;
 
   selectedProject = project;
   document.title = `Планирование ${bug.code} | BugTrack`;
-  const heading = `<h1>Планирование ${esc(bug.code)}</h1>`;
+  const heading = `<h1>${restoring ? 'Восстановление' : 'Планирование'} ${esc(bug.code)}</h1>`;
   const back = `<a class="btn secondary" href="#bug/${bug.id}">Отмена</a>`;
-  const allowed = editing ? canEditPlan(bug,  project) : canConfirmBug(bug, project);
+  const allowed = restoring ? bug.status === 'REJECTED' && project.myRoles.includes('MANAGER')
+    : editing ? canEditPlan(bug, project) : canConfirmBug(bug, project);
 
   if (!allowed) {
     shell(`${heading}<p>Действие недоступно для текущей роли или статуса</p>${back}`, 'S09', 'bugs');
@@ -517,11 +793,12 @@ async function confirmBug(bugId, version, editing = false) {
   ${field('assigneeId', 'Исполнитель', {items: assignees, value: editing ? (bug.assigneeId ?? '') : ''})}
   ${field('reviewerId', 'Проверяющий', {required: true, items: reviewers, value: bug.reviewerId})}
   ${field('basis', 'Основание', {required: true, rows: true, max: 2000})}
+  ${restoring ? field('reason','Причина восстановления',{required:true,rows:true,max:2000}) : ''}
   <p>Дедлайн должен быть с сегодняшнего дня по дату релиза. Исполнителя можно выбрать позже.</p>
   <p id="plan-recommendation" aria-live="polite"></p>
   <p class="message" role="alert" tabindex="-1"></p>
   <div class="actions"><button class="btn" type="submit">Сохранить</button>${back}</div>
-</form>`, 'S09', 'bugs');
+</form>`, restoring ? 'S24' : 'S09', 'bugs');
 
   const form = document.querySelector('#confirm-form');
   const showRecommendation = () => {
@@ -569,7 +846,7 @@ async function confirmBug(bugId, version, editing = false) {
     event.preventDefault();
     if (button.disabled) return;
 
-    const values = Object.fromEntries(new FormData(form));
+    const {reason, ...values} = Object.fromEntries(new FormData(form));
     const body = {
       ...values,
       expectedRevision: bug.revision,
@@ -582,8 +859,10 @@ async function confirmBug(bugId, version, editing = false) {
     button.textContent = 'Сохранение...';
 
     try {
-      await api('/bugs/' + bug.id + (editing ? '/plan' : '/confirm'), {method: editing ? 'PUT'
-            : 'POST', body});
+      const endpoint = restoring ? '/restore' : editing ? '/plan' : '/confirm';
+      await api('/bugs/' + bug.id + endpoint, {
+        method: editing ? 'PUT' : 'POST', body: restoring ? {plan: body, reason} : body
+      });
       if (version === renderVersion) location.hash = '#bug/' + bug.id;
     } catch (error) {
       if (version !== renderVersion) return;
@@ -855,6 +1134,13 @@ async function history(bugId, version) {
     TAKEN: 'взял баг в работу',
     REFUSED: 'освободил баг и перевёл его в статус «Открыт»',
     RESUMED: 'продолжил работу над возвращённым багом',
+    RELEASE_MOVED: 'перенёс баг в другой релиз',
+    REOPENED: 'переоткрыл баг',
+    RESTORED: 'восстановил отклонённый баг',
+    RECURRENCE_REPORTED: 'сообщил о повторном проявлении',
+    DESCRIPTION_EDITED: 'изменил описание',
+    ATTACHMENT_ADDED: 'добавил вложение',
+    COMMENT_ADDED: 'оставил комментарий',
     FIX_SUBMITTED: 'передал исправление на проверку',
     MEMBERSHIP_CHANGED: 'изменил назначения из-за изменения участия'
   };
@@ -863,15 +1149,22 @@ async function history(bugId, version) {
     <li>
       <time datetime="${esc(h.at)}">${date(h.at)} (Москва)</time>
       <p>${esc(h.actor)} ${esc(actionLabels[h.action] || h.action)}.</p>
-      ${h.action === 'PLAN_UPDATED'
-      ? `<p>Было: ${esc(h.before)}</p><p>Стало: ${esc(h.after)}</p>` : ''}
+      ${h.before !== null ? `<p>Было: ${esc(h.before)}</p>` : ''}
+      ${h.after !== null ? `<p>Стало: ${esc(h.after)}</p>` : ''}
       ${h.comment ? `<p>${esc(h.comment)}</p>` : ''}
     </li>`).join('');
 
   shell(`<h1>История ${esc(bug.code)}</h1>
     ${fixesSection(fixes, bug)}
     <ul class="history">${rows}</ul>
-    <a class="btn secondary" href="#bug/${bugId}">К карточке</a>`, 'history', 'bugs');
+    <form id="comment-form" class="form">
+      ${field('text','Комментарий',{required:true,rows:true,max:5000})}
+      <p class="message" role="alert" tabindex="-1"></p>
+      <button class="btn" type="submit">Добавить комментарий</button>
+    </form>
+    <a class="btn secondary" href="#bug/${bugId}">К карточке</a>`, 'S25', 'bugs');
+  submitSetupForm('#comment-form', `/bugs/${bugId}/comments`, version,
+    values => ({text:values.text}), () => render());
 }
 
 
@@ -1156,26 +1449,39 @@ function handleError(error){
 
 async function render(){
   const version=++renderVersion;
-  if(!user){login();return;}
   const parts=location.hash.slice(1).split('/');
+  if(!user){
+    if(parts[0]==='register')register(version);
+    else login();
+    return;
+  }
   shell('<p role="status">Загрузка…</p>');
   try{
     if (parts[0] === 'invite' && parts[1]) {
       await acceptTeamInvitation(parts[1], version);
     } else if (parts[0] === 'project' && parts[1]) {
       if (parts[2] === 'new') await newBug(parts[1], version);
-      else if (parts[2] === 'settings') await teamSettings(parts[1], version);
+      else if (parts[2] === 'settings') await projectSettings(parts[1], version);
+      else if (parts[2] === 'publish' && parts[3]) {
+        await publishRelease(parts[1], parts[3], version);
+      }
       else if (parts[2] === 'invite') await teamInvitations(parts[1], version);
       else if (parts[2] === 'remove-member') await changeTeamMember(parts[1], version, true);
       else if (parts[2] === 'member-roles') await changeTeamMember(parts[1], version, false);
       else await bugList(parts[1], version);
-    } // S20: участники и роли подключены
+    } else if (parts[0] === 'projects' && parts[1] === 'new') {
+      newProject(version);
+    }
     else if (parts[0] === 'bug' && parts[1]) {
       if (parts[2] === 'history') await history(parts[1], version);
+      else if (parts[2] === 'edit') await editDescription(parts[1], version);
       else if (parts[2] === 'confirm') await confirmBug(parts[1], version);
       else if (parts[2] === 'plan') await confirmBug(parts[1], version, true);
       else if (parts[2] === 'reject') await rejectBug(parts[1], version);
       else if (parts[2] === 'refuse') await refuseBug(parts[1], version);
+      else if (parts[2] === 'reopen') await repeatBug(parts[1], version, false);
+      else if (parts[2] === 'recurrence') await repeatBug(parts[1], version, true);
+      else if (parts[2] === 'restore') await confirmBug(parts[1], version, false, true);
       else if (parts[2] === 'submit') await submitFix(parts[1], version);
       else await bugCard(parts[1], version);
     }

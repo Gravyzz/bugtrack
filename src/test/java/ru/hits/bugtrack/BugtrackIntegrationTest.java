@@ -12,8 +12,10 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.*;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import ru.hits.bugtrack.config.DemoData;
 import ru.hits.bugtrack.dto.ApiDtos.*;
 import ru.hits.bugtrack.dto.ApiDtos.CreateBugRequest;
@@ -22,6 +24,7 @@ import ru.hits.bugtrack.repository.*;
 import ru.hits.bugtrack.service.ApiException;
 import ru.hits.bugtrack.service.BugService;
 
+import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -50,6 +53,7 @@ class BugtrackIntegrationTest {
     @Autowired BugRepository bugs;
     @Autowired HistoryEntryRepository history;
     @Autowired UserRepository users;
+    @Autowired PasswordEncoder passwords;
     @Autowired UserSessionRepository sessions;
     @Autowired ProjectRepository projects;
     @Autowired BugService bugService;
@@ -57,6 +61,102 @@ class BugtrackIntegrationTest {
     @Autowired ReleaseRepository releases;
     @Autowired JdbcTemplate jdbc;
     @Autowired PlatformTransactionManager transactionManager;
+
+    @Test void registersUserAndAllowsLoginWithNormalizedEmail() throws Exception {
+        String email = UUID.randomUUID() + "@example.org";
+        String password = "Registration2026!";
+        var account = Map.of("name", "  Новый пользователь  ",
+            "email", email.toUpperCase(Locale.ROOT), "password", password);
+
+        mvc.perform(post("/api/auth/register").contentType(MediaType.APPLICATION_JSON)
+            .content(json.writeValueAsString(account)))
+            .andExpect(status().isNoContent());
+
+        var saved = users.findByEmail(email).orElseThrow();
+        assertThat(saved.getName()).isEqualTo("Новый пользователь");
+        assertThat(saved.getPasswordHash()).isNotEqualTo(password);
+        assertThat(passwords.matches(password, saved.getPasswordHash())).isTrue();
+        mvc.perform(get("/api/auth/me").cookie(login(email, password).cookie()))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.email").value(email));
+    }
+
+    @Test void rejectsDuplicateEmailRegardlessOfCase() throws Exception {
+        var account = Map.of("name", "Другой Захар", "email", "ZAKHAR@EXAMPLE.ORG",
+            "password", "Registration2026!");
+
+        mvc.perform(post("/api/auth/register").contentType(MediaType.APPLICATION_JSON)
+            .content(json.writeValueAsString(account)))
+            .andExpect(status().isConflict())
+            .andExpect(jsonPath("$.fields.email").exists());
+        assertThat(users.findByEmail("zakhar@example.org").orElseThrow().getName()).isEqualTo("Захар");
+    }
+
+    @Test void reportsInvalidRegistrationFields() throws Exception {
+        mvc.perform(post("/api/auth/register").contentType(MediaType.APPLICATION_JSON)
+            .content(json.writeValueAsString(Map.of("name", " ", "email", "invalid", "password", "short"))))
+            .andExpect(status().isBadRequest())
+            .andExpect(jsonPath("$.fields.name").exists())
+            .andExpect(jsonPath("$.fields.email").exists())
+            .andExpect(jsonPath("$.fields.password").exists());
+    }
+
+    @Test void createsProjectAndAssignsCreatorAsManager() throws Exception {
+        Login creator = login("zakhar@example.org");
+        String key = "T" + UUID.randomUUID().toString().substring(0, 8).toUpperCase(Locale.ROOT);
+        var project = Map.of("key", key, "name", "Новый проект", "description", "Описание",
+            "repository", "https://example.org/project");
+        String body = json.writeValueAsString(project);
+
+        var response = mvc.perform(post("/api/projects").cookie(creator.cookie()).header("X-CSRF-Token", creator.csrf())
+            .contentType(MediaType.APPLICATION_JSON).content(body))
+            .andExpect(status().isCreated())
+            .andExpect(jsonPath("$.key").value(key))
+            .andExpect(jsonPath("$.myRoles[0]").value("MANAGER"))
+            .andExpect(jsonPath("$.members.length()").value(1))
+            .andExpect(jsonPath("$.members[0].name").value("Захар"))
+            .andReturn().getResponse();
+        String projectId = json.readTree(response.getContentAsString()).get("id").asText();
+        mvc.perform(get("/api/projects/" + projectId).cookie(creator.cookie()))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.myRoles[0]").value("MANAGER"));
+        mvc.perform(post("/api/projects").cookie(creator.cookie()).header("X-CSRF-Token", creator.csrf())
+            .contentType(MediaType.APPLICATION_JSON).content(body))
+            .andExpect(status().isConflict())
+            .andExpect(jsonPath("$.fields.key").exists());
+    }
+
+    @Test void managerAddsReleaseAndDuplicateVersionIsRejected() throws Exception {
+        Login manager = login("zakhar@example.org");
+        String path = "/api/projects/" + DemoData.SHOP_ID + "/releases";
+        String version = "test-" + UUID.randomUUID().toString().substring(0, 12);
+        String body = json.writeValueAsString(Map.of("version", version, "plannedDate", "2099-06-01"));
+
+        mvc.perform(post(path).cookie(manager.cookie()).header("X-CSRF-Token", manager.csrf())
+            .contentType(MediaType.APPLICATION_JSON).content(body))
+            .andExpect(status().isCreated())
+            .andExpect(jsonPath("$.version").value(version))
+            .andExpect(jsonPath("$.plannedDate").value("2099-06-01"))
+            .andExpect(jsonPath("$.released").value(false));
+        mvc.perform(get(path).cookie(manager.cookie()))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$[?(@.version == '" + version + "')]").isNotEmpty());
+        mvc.perform(post(path).cookie(manager.cookie()).header("X-CSRF-Token", manager.csrf())
+            .contentType(MediaType.APPLICATION_JSON).content(body))
+            .andExpect(status().isConflict())
+            .andExpect(jsonPath("$.fields.version").exists());
+    }
+
+    @Test void observerCanReadReleasesButCannotAddOne() throws Exception {
+        Login observer = login("observer@example.org");
+        String path = "/api/projects/" + DemoData.SHOP_ID + "/releases";
+        mvc.perform(get(path).cookie(observer.cookie())).andExpect(status().isOk());
+        mvc.perform(post(path).cookie(observer.cookie()).header("X-CSRF-Token", observer.csrf())
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(json.writeValueAsString(Map.of("version", "observer-release", "plannedDate", "2099-06-01"))))
+            .andExpect(status().isForbidden());
+    }
+
     record Login(Cookie cookie, String csrf) {}
     record WorkFixture(
             UUID projectId,
@@ -171,8 +271,12 @@ class BugtrackIntegrationTest {
         }
     }
     Login login(String email) throws Exception {
+        return login(email, "BugtrackDemo2026!");
+    }
+
+    Login login(String email, String password) throws Exception {
         var response = mvc.perform(post("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
-            .content(json.writeValueAsString(Map.of("email",email,"password","BugtrackDemo2026!"))))
+            .content(json.writeValueAsString(Map.of("email", email, "password", password))))
             .andExpect(status().isOk()).andReturn().getResponse();
         String raw = response.getHeader("Set-Cookie").split(";",2)[0].split("=",2)[1];
         return new Login(new Cookie("BUGTRACK_SESSION", raw), json.readTree(response.getContentAsString()).get("csrfToken").asText());
@@ -564,6 +668,161 @@ class BugtrackIntegrationTest {
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(json.writeValueAsString(new BugRevisionRequest(returned.revision())))).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("IN_PROGRESS"));
     }
+
+    @Test void publishesReleaseAndMovesOnlyItsUnfinishedBugs() throws Exception {
+        WorkFixture fixture = workFixture();
+        BugView pending = openWorkBug(fixture, null);
+        BugView finished = openWorkBug(fixture, null);
+        markClosed(finished.id(), fixture.releaseId());
+        UUID next = newRelease(fixture, "TEST-2", pending.deadline().minusDays(1));
+
+        Login manager = login("zakhar@example.org");
+        String path = "/api/projects/" + fixture.projectId() + "/releases/" + fixture.releaseId();
+        mvc.perform(get(path + "/preview").cookie(manager.cookie()))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.remaining.length()").value(1))
+            .andExpect(jsonPath("$.remaining[0].id").value(pending.id().toString()));
+
+        mvc.perform(post(path + "/publish").cookie(manager.cookie()).header("X-CSRF-Token", manager.csrf())
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(json.writeValueAsString(new PublishReleaseRequest(next, Map.of()))))
+            .andExpect(status().isConflict());
+        assertThat(releases.findById(fixture.releaseId()).orElseThrow().isReleased()).isFalse();
+
+        mvc.perform(post(path + "/publish").cookie(manager.cookie()).header("X-CSRF-Token", manager.csrf())
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(json.writeValueAsString(new PublishReleaseRequest(next, Map.of(pending.id(), pending.revision())))))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.released").value(true));
+        var moved = bugService.get(fixture.managerUserId(), pending.id());
+        assertThat(moved.targetReleaseId()).isEqualTo(next);
+        assertThat(moved.deadline()).isEqualTo(pending.deadline().minusDays(1));
+        assertThat(bugService.get(fixture.managerUserId(), finished.id()).targetReleaseId()).isEqualTo(fixture.releaseId());
+        assertThat(bugService.history(fixture.managerUserId(), pending.id()))
+            .anyMatch(entry -> entry.action().equals("RELEASE_MOVED"));
+    }
+
+    @Test void reopensBeforeReleaseAndReportsRecurrenceAfterRelease() throws Exception {
+        WorkFixture fixture = workFixture();
+        BugView toReopen = openWorkBug(fixture, fixture.developerMemberId());
+        markClosed(toReopen.id(), fixture.releaseId());
+        BugView reopened = bugService.reopen(fixture.managerUserId(), toReopen.id(),
+            new RepeatBugRequest(toReopen.revision(), "Проверка снова не проходит"));
+        assertThat(reopened.status()).isEqualTo(BugStatus.OPEN);
+        assertThat(reopened.assigneeId()).isEqualTo(fixture.developerMemberId());
+        assertThat(reopened.reopenCount()).isOne();
+        assertThat(reopened.fixedReleaseVersion()).isNull();
+
+        markClosed(reopened.id(), fixture.releaseId());
+        jdbc.update("update releases set released_at = now() where id = ?", fixture.releaseId());
+        var reason = new RepeatBugRequest(reopened.revision(), "Воспроизводится после выпуска");
+        assertThatThrownBy(() -> bugService.reopen(fixture.managerUserId(), reopened.id(), reason))
+            .isInstanceOf(ApiException.class);
+        BugView report = bugService.reportRecurrence(fixture.developerUserId(), reopened.id(), reason);
+        assertThat(report.status()).isEqualTo(BugStatus.NEW);
+        assertThat(report.relatedBugId()).isEqualTo(reopened.id());
+    }
+
+    @Test void restoresRejectedBugWithNewPlanAndKeepsPreviousDecisionInHistory() {
+        WorkFixture fixture = workFixture();
+        BugView original = openWorkBug(fixture, null);
+        BugView newBug = bugService.create(fixture.managerUserId(), fixture.projectId(),
+            new CreateBugRequest("Дубликат", "Описание", "Шаги", "Ожидание", "Факт", null, Severity.MAJOR, Priority.HIGH));
+        BugView rejected = bugService.reject(fixture.managerUserId(), newBug.id(),
+            new RejectBugRequest(newBug.revision(), Resolution.DUPLICATE, "Первичное решение", original.code()));
+        BugView restored = bugService.restore(fixture.managerUserId(), rejected.id(),
+            new RestoreBugRequest(workPlan(fixture, rejected.revision(), null), "Дубликат отличался"));
+        assertThat(restored.status()).isEqualTo(BugStatus.OPEN);
+        assertThat(restored.resolution()).isNull();
+        assertThat(restored.relatedBugId()).isNull();
+        assertThat(bugService.history(fixture.managerUserId(), restored.id()))
+            .anyMatch(entry -> entry.action().equals("RESTORED") && entry.before().contains(original.code()));
+    }
+
+    private UUID newRelease(WorkFixture fixture, String version, LocalDate plannedDate) {
+        return new TransactionTemplate(transactionManager).execute(transaction ->
+            releases.save(new Release(UUID.randomUUID(), projects.getReferenceById(fixture.projectId()),
+                version, plannedDate)).getId());
+    }
+
+    private void markClosed(UUID bugId, UUID releaseId) {
+        jdbc.update("update bugs set status = 'CLOSED', resolution = 'FIXED', fixed_release_id = ? where id = ?", releaseId, bugId);
+    }
+
+    @Test void createsBugWithAttachmentAndOnlyLetsProjectMembersDownload() throws Exception {
+        Login manager = login("zakhar@example.org");
+        var fields = new MockMultipartFile("data", "", "application/json",
+            draft("Баг с вложением").getBytes(StandardCharsets.UTF_8));
+        byte[] payload = "Диагностика".getBytes(StandardCharsets.UTF_8);
+        var file = new MockMultipartFile("files", "report.log", "text/plain", payload);
+        String path = "/api/projects/" + DemoData.SHOP_ID + "/bugs/with-attachments";
+
+        var response = mvc.perform(multipart(path).file(fields).file(file)
+            .cookie(manager.cookie()).header("X-CSRF-Token", manager.csrf()))
+            .andExpect(status().isCreated()).andReturn().getResponse();
+        String bugId = json.readTree(response.getContentAsString()).get("id").asText();
+        String attachments = "/api/bugs/" + bugId + "/attachments";
+
+        Login observer = login("observer@example.org");
+        var listed = mvc.perform(get(attachments).cookie(observer.cookie()))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$[0].filename").value("report.log")).andReturn().getResponse();
+        String attachmentId = json.readTree(listed.getContentAsString()).get(0).get("id").asText();
+        mvc.perform(get(attachments + "/" + attachmentId).cookie(observer.cookie()))
+            .andExpect(status().isOk()).andExpect(header().string("Content-Disposition",
+                org.hamcrest.Matchers.startsWith("attachment"))).andExpect(content().bytes(payload));
+
+        BugView privateBug = openWorkBug(workFixture(), null);
+        mvc.perform(get("/api/bugs/" + privateBug.id() + "/attachments/" + attachmentId).cookie(observer.cookie()))
+            .andExpect(status().isNotFound());
+        mvc.perform(get(attachments + "/" + attachmentId))
+            .andExpect(status().isUnauthorized());
+
+        String outsiderEmail = UUID.randomUUID() + "@example.org";
+        String outsiderPassword = "Outsider2026!";
+        mvc.perform(post("/api/auth/register").contentType(MediaType.APPLICATION_JSON)
+            .content(json.writeValueAsString(new RegisterRequest("Внешний пользователь", outsiderEmail, outsiderPassword))))
+            .andExpect(status().isNoContent());
+        Login outsider = login(outsiderEmail, outsiderPassword);
+        mvc.perform(get(attachments + "/" + attachmentId).cookie(outsider.cookie()))
+            .andExpect(status().isNotFound());
+    }
+
+    @Test void rejectsInvalidAttachmentWithoutSavingBug() throws Exception {
+        Login manager = login("zakhar@example.org");
+        long before = bugs.count();
+        var fields = new MockMultipartFile("data", "", "application/json",
+            draft("Баг с неверным файлом").getBytes(StandardCharsets.UTF_8));
+        var invalid = new MockMultipartFile("files", "not-an-image.png", "image/png",
+            "Обычный текст".getBytes(StandardCharsets.UTF_8));
+        mvc.perform(multipart("/api/projects/" + DemoData.SHOP_ID + "/bugs/with-attachments").file(fields).file(invalid)
+            .cookie(manager.cookie()).header("X-CSRF-Token", manager.csrf()))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("$.fields.files").exists());
+        assertThat(bugs.count()).isEqualTo(before);
+    }
+
+    @Test void observesAndCommentsButCannotEditBugDescription() throws Exception {
+        Login author = login("ivan@example.org");
+        Login observer = login("observer@example.org");
+        var bug = create(author, "Баг для обсуждения");
+        String path = "/api/bugs/" + bug.get("id").asText();
+        String edit = json.writeValueAsString(new EditBugDescriptionRequest(bug.get("revision").asLong(), "Новое описание"));
+
+        mvc.perform(patch(path + "/description").cookie(observer.cookie()).header("X-CSRF-Token", observer.csrf())
+            .contentType(MediaType.APPLICATION_JSON).content(edit)).andExpect(status().isForbidden());
+        mvc.perform(patch(path + "/description").cookie(author.cookie()).header("X-CSRF-Token", author.csrf())
+            .contentType(MediaType.APPLICATION_JSON).content(edit))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.description").value("Новое описание"));
+        mvc.perform(patch(path + "/description").cookie(author.cookie()).header("X-CSRF-Token", author.csrf())
+            .contentType(MediaType.APPLICATION_JSON).content(edit)).andExpect(status().isConflict());
+        mvc.perform(post(path + "/comments").cookie(observer.cookie()).header("X-CSRF-Token", observer.csrf())
+            .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(new AddBugCommentRequest("Нашёл пример"))))
+            .andExpect(status().isNoContent());
+        mvc.perform(get(path + "/history").cookie(author.cookie()))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$[?(@.action == 'DESCRIPTION_EDITED' && @.after == 'Новое описание')]").isNotEmpty())
+            .andExpect(jsonPath("$[?(@.action == 'COMMENT_ADDED' && @.comment == 'Нашёл пример')]").isNotEmpty());
+    }
+}
     BugView workingBug(WorkFixture f) {
         BugView open = openWorkBug(f, null);
         return bugService.take(f.developerUserId(), open.id(), new BugRevisionRequest(open.revision()));

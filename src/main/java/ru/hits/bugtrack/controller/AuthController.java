@@ -19,6 +19,10 @@ public class AuthController {
         this.auth = auth; this.sessions = sessions; this.secure = secure;
     }
 
+    @PostMapping(value = "/register", consumes = MediaType.APPLICATION_JSON_VALUE)
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void register(@Valid @RequestBody RegisterRequest data) { auth.register(data); }
+
     @PostMapping(value = "/login", consumes = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<UserView> login(@Valid @RequestBody LoginRequest data, HttpServletRequest request) {
         var result = auth.login(data, sessions.cookieToken(request));

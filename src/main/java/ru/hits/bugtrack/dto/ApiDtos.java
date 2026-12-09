@@ -1,5 +1,6 @@
 package ru.hits.bugtrack.dto;
 
+import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
 import ru.hits.bugtrack.model.*;
 import java.time.Instant;
@@ -12,6 +13,26 @@ public final class ApiDtos {
     public record LoginRequest(
         @NotBlank(message = "Введите email") @Email(message = "Проверьте email") @Size(max = 254) String email,
         @NotBlank(message = "Введите пароль") @Size(max = 128) String password) {}
+
+    public record RegisterRequest(
+        @NotBlank(message = "Введите имя") @Size(max = 100, message = "Имя должно быть не длиннее 100 символов") String name,
+        @NotBlank(message = "Введите email") @Email(message = "Проверьте email")
+        @Size(max = 254, message = "Email должен быть не длиннее 254 символов") String email,
+        @NotBlank(message = "Введите пароль")
+        @Size(min = 8, max = 128, message = "Пароль должен содержать от 8 до 128 символов") String password) {}
+
+    public record CreateProjectRequest(
+        @NotBlank(message = "Введите название проекта")
+        @Size(max = 120, message = "Название должно быть не длиннее 120 символов") String name,
+        @NotBlank(message = "Введите ключ проекта")
+        @Pattern(regexp = "[A-Z][A-Z0-9]{1,9}", message = "От 2 до 10 заглавных латинских букв или цифр, начиная с буквы") String key,
+        @Size(max = 10000, message = "Описание должно быть не длиннее 10000 символов") String description,
+        @Size(max = 2048, message = "Ссылка должна быть не длиннее 2048 символов") String repository) {}
+
+    public record CreateReleaseRequest(
+        @NotBlank(message = "Введите номер релиза")
+        @Size(max = 40, message = "Номер релиза должен быть не длиннее 40 символов") String version,
+        @NotNull(message = "Укажите плановую дату") LocalDate plannedDate) {}
 
     public record CreateBugRequest(
         @NotBlank(message = "Введите заголовок бага") @Size(max = 200, message = "Не больше 200 символов") String title,
@@ -34,7 +55,9 @@ public final class ApiDtos {
                           UUID reviewerId,  UUID assigneeId, String assignee,
                           UUID targetReleaseId, String targetReleaseVersion,
                           LocalDate deadline, String basis, boolean blocksRelease, Resolution resolution,
-                          UUID relatedBugId, String relatedBugCode) {}
+                          UUID relatedBugId, String relatedBugCode,
+                          String fixedReleaseVersion, boolean fixedReleasePublished,
+                          int reopenCount, UUID authorMemberId) {}
 
     public record SubmitFixRequest(
             @NotNull @PositiveOrZero Long expectedRevision,
@@ -53,6 +76,20 @@ public final class ApiDtos {
     public record HistoryView(UUID id, String actor, Instant at, String action,
                               String field, String before, String after, String comment) {}
     public record ApiError(String code, String message, Map<String, String> fields) {}
+    public record EditBugDescriptionRequest(@NotNull @PositiveOrZero Long expectedRevision,
+                                            @NotBlank @Size(max = 10000) String description) {}
+    public record AddBugCommentRequest(@NotBlank @Size(max = 5000) String text) {}
+    public record AttachmentView(UUID id, String filename, String mediaType, int sizeBytes, Instant createdAt) {}
+
+    public record ReleaseBugView(UUID id, String code, String title, long revision) {}
+    public record ReleasePreview(ReleaseView release, List<ReleaseBugView> remaining) {}
+    public record PublishReleaseRequest(UUID nextReleaseId,
+                                        @NotNull Map<@NotNull UUID, @NotNull @PositiveOrZero Long> expectedRevisions) {}
+    public record RepeatBugRequest(@NotNull @PositiveOrZero Long expectedRevision,
+                                   @NotBlank @Size(max = 2000) String reason) {}
+    public record RestoreBugRequest(@NotNull @Valid ConfirmBugRequest plan,
+                                    @NotBlank @Size(max = 2000) String reason) {}
+
     public record ReleaseView(UUID id, String version, LocalDate plannedDate, boolean released) {}
 
     public record ConfirmBugRequest(

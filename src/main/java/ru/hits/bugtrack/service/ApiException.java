@@ -1,5 +1,7 @@
 package ru.hits.bugtrack.service;
 
+import org.hibernate.exception.ConstraintViolationException;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 
 import java.util.Map;
@@ -36,6 +38,17 @@ public class ApiException extends RuntimeException {
 
     public static ApiException validation(String field, String message) {
         return new ApiException(HttpStatus.BAD_REQUEST, "VALIDATION", message, Map.of(field,message));
+    }
+
+    static RuntimeException duplicateField(DataIntegrityViolationException error, String constraint,
+                                           String field, String message) {
+        for (Throwable cause = error.getCause(); cause != null; cause = cause.getCause()) {
+            if (cause instanceof ConstraintViolationException violation
+                && constraint.equals(violation.getConstraintName())) {
+                return new ApiException(HttpStatus.CONFLICT, "CONFLICT", message, Map.of(field, message));
+            }
+        }
+        return error;
     }
 
     public static ApiException conflict(String message) {

@@ -45,6 +45,10 @@ public class Release {
         return plannedDate;
     }
 
+    public void publish(Instant at) {
+        this.releasedAt = at;
+    }
+
     public boolean isReleased() {
         return releasedAt != null;
     }

@@ -31,6 +31,12 @@ public interface BugRepository extends JpaRepository<Bug, UUID>, JpaSpecificatio
     @Query("select b from Bug b where b.id = :id")
     Optional<Bug> lockById(@Param("id") UUID id);
 
+    List<Bug> findByTargetReleaseIdAndStatusInOrderById(UUID releaseId, Collection<BugStatus> statuses);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select b from Bug b where b.targetRelease.id = :releaseId and b.status in :statuses order by b.id")
+    List<Bug> lockReleaseBugs(@Param("releaseId") UUID releaseId, @Param("statuses") Collection<BugStatus> statuses);
+
     Optional<Bug> findByProjectIdAndNumber(UUID projectId, int number);
 
     long countByassigneeIdAndStatusInAndIdNot(UUID assigneeId, Collection<BugStatus> statuses, UUID bugId);
