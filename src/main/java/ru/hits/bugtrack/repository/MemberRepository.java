@@ -8,6 +8,8 @@ import java.time.Instant;
 import java.util.*;
 
 public interface MemberRepository extends JpaRepository<Member, UUID> {
+    Optional<Member> findByUserIdAndProjectId(UUID userId, UUID projectId);
+
     @EntityGraph(attributePaths = {"user", "project", "roles"})
     Optional<Member> findByUserIdAndProjectIdAndActiveTrue(UUID userId, UUID projectId);
 

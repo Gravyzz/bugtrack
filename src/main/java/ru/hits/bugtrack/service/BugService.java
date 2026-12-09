@@ -72,6 +72,8 @@ public class BugService {
 
 
     private BugView savePlan(UUID actorId, UUID bugId, ConfirmBugRequest data, boolean confirming) {
+        UUID lockedProjectId = bugs.findProjectId(bugId).orElseThrow(ApiException::notFound);
+        projects.lockById(lockedProjectId).orElseThrow(ApiException::notFound);
         Bug bug = bugs.findById(bugId).orElseThrow(ApiException::notFound);
         UUID projectId = bug.getProject().getId();
         Member actor = access.requireMember(actorId, projectId);
@@ -169,11 +171,11 @@ public class BugService {
     @Transactional
     public BugView reject(UUID actorId, UUID bugId, RejectBugRequest data) {
         UUID projectId = bugs.findProjectId(bugId).orElseThrow(ApiException::notFound);
+        Project project = projects.lockById(projectId).orElseThrow(ApiException::notFound);
         Member actor = access.requireMember(actorId, projectId);
         if (!actor.getRoles().contains(Role.MANAGER)) {
             throw ApiException.forbidden();
         }
-        Project project = projects.lockById(projectId).orElseThrow(ApiException::notFound);
         Bug bug = bugs.findById(bugId).orElseThrow(ApiException::notFound);
         if (bug.getRevision() != data.expectedRevision()) {
             throw ApiException.conflict("Карточка устарела. Обновите её");
@@ -430,6 +432,7 @@ public class BugService {
 
     private WorkContext lockWorkContext(UUID actorId, UUID bugId) {
         UUID projectId = bugs.findProjectId(bugId).orElseThrow(ApiException::notFound);
+        projects.lockById(projectId).orElseThrow(ApiException::notFound);
         Member actor = access.requireMember(actorId, projectId);
         members.lockById(actor.getId()).orElseThrow(ApiException::notFound);
         entityManager.refresh(actor);

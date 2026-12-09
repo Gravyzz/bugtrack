@@ -10,6 +10,17 @@ import java.time.Instant;
 import java.util.*;
 
 public interface BugRepository extends JpaRepository<Bug, UUID>, JpaSpecificationExecutor<Bug> {
+    @Query("""
+            select b from Bug b
+            where b.project.id = :projectId
+              and b.status not in (ru.hits.bugtrack.model.BugStatus.CLOSED,
+                                   ru.hits.bugtrack.model.BugStatus.REJECTED)
+              and (b.assignee.id = :memberId or b.reviewer.id = :memberId)
+            order by b.number
+            """)
+    List<Bug> findMemberAssignments(@Param("projectId") UUID projectId,
+                                    @Param("memberId") UUID memberId);
+
     @EntityGraph(attributePaths = {"project", "author.user", "reviewer.user"})
     Optional<Bug> findById(UUID id);
 

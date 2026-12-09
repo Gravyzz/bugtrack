@@ -715,4 +715,197 @@ class BugtrackIntegrationTest {
         assertThat(fixCount(bug.id())).isZero();
         assertThat(bugService.get(f.developerUserId(), bug.id()).status()).isEqualTo(BugStatus.IN_PROGRESS);
     }
+
+    @Autowired ru.hits.bugtrack.service.TeamService teamService;
+
+    ru.hits.bugtrack.dto.TeamDtos.TeamMemberView teamMember(WorkFixture f, UUID memberId) {
+        return teamService.list(f.managerUserId(), f.projectId()).stream()
+                .filter(m -> m.id().equals(memberId)).findFirst().orElseThrow();
+    }
+
+    ru.hits.bugtrack.dto.TeamDtos.RemoveMemberRequest removal(
+            long revision, Map<UUID, UUID> replacements) {
+        return new ru.hits.bugtrack.dto.TeamDtos.RemoveMemberRequest(
+                revision, "Больше не участвует", replacements);
+    }
+
+    @Test
+    void invitationJoinsNewMemberAndDoesNotEscalateExistingMember() {
+        WorkFixture f = workFixture();
+        User newcomer = users.save(new User(UUID.randomUUID(), "Новый участник",
+                UUID.randomUUID() + "@example.org", "unused"));
+        var invite = teamService.invite(f.managerUserId(), f.projectId(),
+                new ru.hits.bugtrack.dto.TeamDtos.InviteRequest(Set.of(Role.DEVELOPER)));
+        assertThat(teamService.preview(invite.token()).projectId()).isEqualTo(f.projectId());
+        assertThat(teamService.join(newcomer.getId(), invite.token())).isEqualTo(f.projectId());
+        Member joined = members.findByUserIdAndProjectId(newcomer.getId(), f.projectId()).orElseThrow();
+        assertThat(joined.getRoles()).containsExactly(Role.DEVELOPER);
+        var managerInvite = teamService.invite(f.managerUserId(), f.projectId(),
+                new ru.hits.bugtrack.dto.TeamDtos.InviteRequest(Set.of(Role.MANAGER)));
+        teamService.join(newcomer.getId(), managerInvite.token());
+        assertThat(members.findById(joined.getId()).orElseThrow().getRoles())
+                .containsExactly(Role.DEVELOPER);
+    }
+
+    @Test
+    void revokedAndExpiredInvitationsCannotReactivateMember() {
+        WorkFixture f = workFixture();
+        teamService.remove(f.managerUserId(), f.projectId(), f.otherMemberId(), removal(teamMember(f, f.otherMemberId()).revision(), Map.of()));
+        var revoked = teamService.invite(f.managerUserId(), f.projectId(),
+                new ru.hits.bugtrack.dto.TeamDtos.InviteRequest(Set.of(Role.DEVELOPER)));
+        teamService.revoke(f.managerUserId(), f.projectId(), revoked.id());
+        assertThatThrownBy(() -> teamService.join(f.otherUserId(), revoked.token()))
+                .isInstanceOf(ApiException.class);
+        var expired = teamService.invite(f.managerUserId(), f.projectId(),
+                new ru.hits.bugtrack.dto.TeamDtos.InviteRequest(Set.of(Role.TESTER)));
+        jdbc.update("update invitations set created_at = now() - interval '8 days', expires_at = now() - interval '1 day' where id = ?",
+                expired.id());
+        assertThatThrownBy(() -> teamService.join(f.otherUserId(), expired.token()))
+                .isInstanceOf(ApiException.class);
+        assertThat(members.findById(f.otherMemberId()).orElseThrow().isActive()).isFalse();
+    }
+
+    @Test
+    void reactivationReusesMembershipAndInvitationRoles() {
+        WorkFixture f = workFixture();
+        teamService.remove(f.managerUserId(), f.projectId(), f.otherMemberId(), removal(teamMember(f, f.otherMemberId()).revision(), Map.of()));
+        var invite = teamService.invite(f.managerUserId(), f.projectId(),
+                new ru.hits.bugtrack.dto.TeamDtos.InviteRequest(Set.of(Role.TESTER)));
+        teamService.join(f.otherUserId(), invite.token());
+        Member restored = members.findByUserIdAndProjectId(f.otherUserId(), f.projectId()).orElseThrow();
+        assertThat(restored.getId()).isEqualTo(f.otherMemberId());
+        assertThat(restored.isActive()).isTrue();
+        assertThat(restored.getRoles()).containsExactly(Role.TESTER);
+    }
+
+    @Test
+    void lastManagerCannotBeRemovedOrDemoted() {
+        WorkFixture f = workFixture();
+        assertThatThrownBy(() -> teamService.remove(f.managerUserId(), f.projectId(),
+                f.reviewerMemberId(), removal(teamMember(f, f.reviewerMemberId()).revision(), Map.of()))).isInstanceOf(ApiException.class);
+        assertThatThrownBy(() -> teamService.changeRoles(f.managerUserId(), f.projectId(),
+                f.reviewerMemberId(), new ru.hits.bugtrack.dto.TeamDtos.ChangeMemberRequest(
+                        teamMember(f, f.reviewerMemberId()).revision(), Set.of(Role.TESTER), Map.of()))).isInstanceOf(ApiException.class);
+        assertThat(teamMember(f, f.reviewerMemberId()).roles()).contains(Role.MANAGER);
+    }
+
+    @Test
+    void removingAssigneeInterruptsReviewButPreservesAttemptAndPlan() {
+        WorkFixture f = workFixture();
+        BugView open = openWorkBug(f, f.developerMemberId());
+        BugView working = bugService.take(f.developerUserId(), open.id(), new BugRevisionRequest(open.revision()));
+        BugView review = bugService.submit(f.developerUserId(), working.id(), fixData(working, f.releaseId()));
+        var attemptsBefore = bugService.fixes(f.managerUserId(), review.id());
+        teamService.remove(f.managerUserId(), f.projectId(), f.developerMemberId(), removal(teamMember(f, f.developerMemberId()).revision(), Map.of()));
+        BugView result = bugService.get(f.managerUserId(), review.id());
+        assertThat(result.status()).isEqualTo(BugStatus.OPEN);
+        assertThat(result.assigneeId()).isNull();
+        assertThat(result.targetReleaseId()).isEqualTo(review.targetReleaseId());
+        assertThat(result.deadline()).isEqualTo(review.deadline());
+        assertThat(result.revision()).isGreaterThan(review.revision());
+        assertThat(bugService.fixes(f.managerUserId(), review.id())).isEqualTo(attemptsBefore);
+        assertThat(bugService.history(f.managerUserId(), review.id()))
+                .anySatisfy(h -> assertThat(h.comment()).contains("прервана"));
+        assertThatThrownBy(() -> bugService.get(f.developerUserId(), review.id())).isInstanceOf(ApiException.class);
+    }
+
+    @Test
+    void reviewerTransferRejectsOwnAssigneeAndRollsBackThenAcceptsIndependentReplacement() {
+        WorkFixture f = workFixture();
+        teamService.changeRoles(f.managerUserId(), f.projectId(), f.otherMemberId(),
+                new ru.hits.bugtrack.dto.TeamDtos.ChangeMemberRequest(teamMember(f, f.otherMemberId()).revision(), Set.of(Role.MANAGER), Map.of()));
+        BugView bug = openWorkBug(f, f.developerMemberId());
+        teamService.changeRoles(f.managerUserId(), f.projectId(), f.developerMemberId(),
+                new ru.hits.bugtrack.dto.TeamDtos.ChangeMemberRequest(teamMember(f, f.developerMemberId()).revision(),
+                        Set.of(Role.DEVELOPER, Role.TESTER), Map.of()));
+        long beforeHistory = history.count();
+        assertThatThrownBy(() -> teamService.remove(f.otherUserId(), f.projectId(),
+                f.reviewerMemberId(), removal(teamMember(f, f.reviewerMemberId()).revision(), Map.of(bug.id(), f.developerMemberId()))))
+                .isInstanceOf(ApiException.class);
+        assertThat(history.count()).isEqualTo(beforeHistory);
+        assertThat(members.findById(f.reviewerMemberId()).orElseThrow().isActive()).isTrue();
+        teamService.remove(f.otherUserId(), f.projectId(), f.reviewerMemberId(),
+                removal(teamMember(f, f.reviewerMemberId()).revision(), Map.of(bug.id(), f.otherMemberId())));
+        BugView after = bugService.get(f.otherUserId(), bug.id());
+        assertThat(after.reviewerId()).isEqualTo(f.otherMemberId());
+        assertThat(after.author()).isEqualTo(bug.author());
+        assertThat(after.assigneeId()).isEqualTo(f.developerMemberId());
+    }
+
+    @Test
+    void removingDeveloperRoleFreesBugAndStaleMembershipVersionFails() {
+        WorkFixture f = workFixture();
+        BugView bug = openWorkBug(f, f.developerMemberId());
+        bugService.take(f.developerUserId(), bug.id(), new BugRevisionRequest(bug.revision()));
+        long originalRevision = teamMember(f, f.developerMemberId()).revision();
+        var changed = teamService.changeRoles(f.managerUserId(), f.projectId(), f.developerMemberId(),
+                new ru.hits.bugtrack.dto.TeamDtos.ChangeMemberRequest(originalRevision, Set.of(Role.TESTER), Map.of()));
+        assertThat(changed.revision()).isGreaterThan(0);
+        assertThat(bugService.get(f.managerUserId(), bug.id()).assigneeId()).isNull();
+        assertThatThrownBy(() -> teamService.changeRoles(f.managerUserId(), f.projectId(), f.developerMemberId(),
+                new ru.hits.bugtrack.dto.TeamDtos.ChangeMemberRequest(originalRevision, Set.of(Role.DEVELOPER), Map.of())))
+                .isInstanceOf(ApiException.class);
+    }
+
+    @Test
+    void developerCannotManageInvitesOrRoles() {
+        WorkFixture f = workFixture();
+        assertThatThrownBy(() -> teamService.invite(f.developerUserId(), f.projectId(),
+                new ru.hits.bugtrack.dto.TeamDtos.InviteRequest(Set.of(Role.MANAGER))))
+                .isInstanceOf(ApiException.class);
+        assertThatThrownBy(() -> teamService.remove(f.developerUserId(), f.projectId(),
+                f.otherMemberId(), removal(teamMember(f, f.otherMemberId()).revision(), Map.of()))).isInstanceOf(ApiException.class);
+    }
+
+    @Test
+    void concurrentDemotionsCannotRemoveBothManagers() throws Exception {
+        WorkFixture f = workFixture();
+        var second = teamService.changeRoles(f.managerUserId(), f.projectId(), f.otherMemberId(),
+                new ru.hits.bugtrack.dto.TeamDtos.ChangeMemberRequest(teamMember(f, f.otherMemberId()).revision(), Set.of(Role.MANAGER), Map.of()));
+        long firstRevision = teamMember(f, f.reviewerMemberId()).revision();
+        assertThat(race(
+                () -> teamService.changeRoles(f.managerUserId(), f.projectId(), f.reviewerMemberId(),
+                        new ru.hits.bugtrack.dto.TeamDtos.ChangeMemberRequest(firstRevision, Set.of(Role.TESTER), Map.of())),
+                () -> teamService.changeRoles(f.otherUserId(), f.projectId(), f.otherMemberId(),
+                        new ru.hits.bugtrack.dto.TeamDtos.ChangeMemberRequest(second.revision(), Set.of(Role.TESTER), Map.of()))
+        )).containsExactlyInAnyOrder(true, false);
+    }
+
+    @Test
+    void takingBugConcurrentlyWithExclusionCannotLeaveExcludedAssignee() throws Exception {
+        WorkFixture f = workFixture();
+        BugView bug = openWorkBug(f, f.developerMemberId());
+        long memberRevision = teamMember(f, f.developerMemberId()).revision();
+        race(() -> {
+                try {
+                    bugService.take(f.developerUserId(), bug.id(), new BugRevisionRequest(bug.revision()));
+                } catch (ApiException ex) {
+                    if (ex.getStatus().value() != 404) throw ex;
+                }
+             },
+             () -> teamService.remove(f.managerUserId(), f.projectId(), f.developerMemberId(), removal(memberRevision, Map.of())));
+        assertThat(members.findById(f.developerMemberId()).orElseThrow().isActive()).isFalse();
+        BugView after = bugService.get(f.managerUserId(), bug.id());
+        assertThat(after.status()).isEqualTo(BugStatus.OPEN);
+        assertThat(after.assigneeId()).isNull();
+    }
+
+    @Test
+    void invitationHttpRequiresSessionCsrfAndManager() throws Exception {
+        WorkFixture f = workFixture();
+        String url = "/api/projects/" + f.projectId() + "/invitations";
+        Login manager = login("zakhar@example.org");
+        Login dev = login("ivan@example.org");
+        mvc.perform(post(url).contentType(MediaType.APPLICATION_JSON)
+                .content("{\"roles\":[\"DEVELOPER\"]}")).andExpect(status().isUnauthorized());
+        mvc.perform(post(url).cookie(manager.cookie()).contentType(MediaType.APPLICATION_JSON)
+                .content("{\"roles\":[\"DEVELOPER\"]}")).andExpect(status().isForbidden());
+        mvc.perform(post(url).cookie(dev.cookie()).header("X-CSRF-Token", dev.csrf())
+                .contentType(MediaType.APPLICATION_JSON).content("{\"roles\":[\"DEVELOPER\"]}"))
+                .andExpect(status().isForbidden());
+        mvc.perform(post(url).cookie(manager.cookie()).header("X-CSRF-Token", manager.csrf())
+                .contentType(MediaType.APPLICATION_JSON).content("{\"roles\":[\"DEVELOPER\"]}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.token").isString());
+    }
+
 }
