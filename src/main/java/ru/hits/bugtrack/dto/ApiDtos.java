@@ -35,6 +35,20 @@ public final class ApiDtos {
                           UUID targetReleaseId, String targetReleaseVersion,
                           LocalDate deadline, String basis, boolean blocksRelease, Resolution resolution,
                           UUID relatedBugId, String relatedBugCode) {}
+
+    public record SubmitFixRequest(
+            @NotNull @PositiveOrZero Long expectedRevision,
+            @NotNull(message = "Выберите релиз") UUID releaseId,
+            @NotBlank(message = "Опишите исправление")
+            @Size(max = 5000) String description,
+            @NotNull @Size(min = 1, max = 20, message = "Укажите от 1 до 20 ссылок")
+            List<@NotBlank @Size(max = 2048) String> links
+    ) {}
+
+    public record FixView(UUID id, int ordinal, UUID releaseId, String releaseVersion,
+                          String author, String description, List<String> links,
+                          Instant submittedAt, Boolean accepted) {}
+
     public record BugPage(List<BugView> items, long total, int page, int totalPages) {}
     public record HistoryView(UUID id, String actor, Instant at, String action,
                               String field, String before, String after, String comment) {}

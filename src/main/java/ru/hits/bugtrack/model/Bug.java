@@ -149,6 +149,10 @@ public class Bug {
         this.status = BugStatus.OPEN;
     }
 
+    public void submit() {
+        this.status = BugStatus.IN_REVIEW;
+    }
+
     public void resume() {
         this.status = BugStatus.IN_PROGRESS;
     }

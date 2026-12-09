@@ -191,6 +191,147 @@ function canResumeBug(bug, project) {
       && bug.reviewerId !== project.myMemberId;
 }
 
+function canSubmitFix(bug, project) {
+  return project.myRoles.includes('DEVELOPER')
+      && bug.status === 'IN_PROGRESS'
+      && bug.assigneeId === project.myMemberId
+      && Boolean(bug.reviewerId)
+      && bug.reviewerId !== project.myMemberId;
+}
+
+function httpsLink(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+function fixesSection(fixes, bug) {
+  if (!fixes.length) return '';
+  return `<section class="fixes" aria-label="Попытки исправления">
+    <h2>Попытки исправления</h2>
+    ${fixes.map((fix, index) => `<article class="fix-attempt">
+      <h3>Попытка №${esc(fix.ordinal)}${index === 0 && bug.status === 'IN_REVIEW' ? ' — на проверке' : ''}</h3>
+      <p>Релиз попытки: ${esc(fix.releaseVersion)}</p>
+      <p>${esc(fix.author)} · ${date(fix.submittedAt)} (Москва)</p>
+      <p class="fix-description">${esc(fix.description)}</p>
+      <ul>${fix.links.map(link => `<li>${httpsLink(link)
+        ? `<a href="${esc(link)}" target="_blank" rel="noopener noreferrer">${esc(link)}</a>`
+        : esc(link)}</li>`).join('')}</ul>
+      <p>${fix.accepted === true ? 'Принято' : fix.accepted === false ? 'Возвращено' : 'Решение не принято'}</p>
+    </article>`).join('')}
+  </section>`;
+}
+
+async function submitFix(bugId, version) {
+  const bug = await api('/bugs/' + bugId);
+  const project = await api('/projects/' + bug.projectId);
+  if (version !== renderVersion) return;
+  selectedProject = project;
+  document.title = `Передача исправления ${bug.code} | BugTrack`;
+  const key = `bugtrack.submit.${user.id}.${bug.id}`;
+  let draft = {};
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(key) || '{}');
+    if (saved && typeof saved === 'object') draft = saved;
+  } catch {}
+  const savedText = name => typeof draft[name] === 'string' ? draft[name] : '';
+  const back = `<a class="btn secondary" href="#bug/${bug.id}">К карточке</a>`;
+  const savedDraft = () => `<p>Сохранённый черновик:</p><pre class="saved-reason">${esc([
+    savedText('releaseId'), savedText('description'), savedText('links')
+  ].filter(Boolean).join('\n\n'))}</pre>`;
+
+  if (!canSubmitFix(bug, project)) {
+    shell(`<h1>Передача исправления ${esc(bug.code)}</h1>
+      <p>Действие недоступно. Исправление отправляет текущий исполнитель из статуса «В работе».</p>
+      ${Object.keys(draft).length ? savedDraft() : ''}${back}`, 'S12', 'bugs');
+    return;
+  }
+
+  const releases = (await api('/projects/' + bug.projectId + '/releases'))
+      .filter(release => !release.released);
+  if (version !== renderVersion) return;
+  if (!releases.length) {
+    shell(`<h1>Передача исправления ${esc(bug.code)}</h1>
+      <p>Нет невыпущенных релизов. Руководителю нужно добавить релиз.</p>
+      ${Object.keys(draft).length ? savedDraft() : ''}${back}`, 'S12', 'bugs');
+    return;
+  }
+  const releaseItems = {'': 'Выберите релиз'};
+  releases.forEach(release => {
+    releaseItems[release.id] = `${release.version}, ${planDate(release.plannedDate)}`;
+  });
+  const selectedRelease = savedText('releaseId');
+  if (selectedRelease && !releaseItems[selectedRelease]) {
+    releaseItems[selectedRelease] = 'Ранее выбранный релиз недоступен — выберите другой';
+  }
+  shell(`<h1>Передать исправление ${esc(bug.code)}</h1>
+    <p>Укажите релиз исправления и ссылки на коммиты или MR. Плановый релиз бага не изменится.</p>
+    <form id="submit-fix-form" class="form" novalidate>
+      ${field('releaseId', 'Релиз исправления', {required: true, items: releaseItems, value: selectedRelease})}
+      ${field('description', 'Описание исправления', {required: true, rows: true, max: 5000, value: savedText('description')})}
+      ${field('links', 'HTTPS-ссылки на коммиты или MR', {required: true, rows: true, max: 40979, value: savedText('links')})}
+      <p>Одна ссылка на строку. От 1 до 20 ссылок, каждая до 2048 символов.</p>
+      <p class="message" role="alert" tabindex="-1"></p>
+      <div class="actions">
+        <button class="btn" type="submit">Передать на проверку</button>
+        ${back}
+        <button class="btn secondary" type="button" id="reload-submit" hidden>Загрузить актуальные данные</button>
+      </div>
+    </form>`, 'S12', 'bugs');
+
+  const form = document.querySelector('#submit-fix-form');
+  const button = form.querySelector('button[type=submit]');
+  const reload = form.querySelector('#reload-submit');
+  const values = () => Object.fromEntries(new FormData(form));
+  const saveDraft = () => {
+    try { sessionStorage.setItem(key, JSON.stringify(values())); } catch {}
+  };
+  form.addEventListener('input', saveDraft);
+  form.addEventListener('change', saveDraft);
+  reload.addEventListener('click', () => { saveDraft(); render(); });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (button.disabled) return;
+    saveDraft();
+    const data = values();
+    const description = data.description.trim();
+    const links = data.links.split(/\r?\n/).map(link => link.trim()).filter(Boolean);
+    const errors = {};
+    if (!releases.some(release => release.id === data.releaseId)) errors.releaseId = 'Выберите невыпущенный релиз';
+    if (!description || description.length > 5000) errors.description = 'Укажите описание от 1 до 5000 символов';
+    if (!links.length || links.length > 20 || links.some(link => link.length > 2048 || !httpsLink(link))) {
+      errors.links = 'Укажите от 1 до 20 HTTPS-ссылок до 2048 символов каждая';
+    }
+    if (Object.keys(errors).length) {
+      formErrors(new ApiError(400, {message: 'Проверьте поля исправления.', fields: errors}), form);
+      return;
+    }
+    button.disabled = true;
+    button.textContent = 'Отправка…';
+    try {
+      await api(`/bugs/${bug.id}/submit`, {
+        method: 'POST',
+        body: {expectedRevision: bug.revision, releaseId: data.releaseId, description, links}
+      });
+      try { sessionStorage.removeItem(key); } catch {}
+      if (version === renderVersion) location.hash = '#bug/' + bug.id;
+    } catch (error) {
+      if (version !== renderVersion) return;
+      if (error.status === 401) { handleError(error); return; }
+      const uncertain = !(error instanceof ApiError) || error.status === 0 || error.status >= 500;
+      formErrors(uncertain ? new ApiError(error.status || 0, {
+        message: 'Результат отправки не подтверждён. Черновик сохранён. Загрузите актуальные данные перед повтором.'
+      }) : error, form);
+      button.textContent = 'Передать на проверку';
+      if (error.status === 409 || uncertain) reload.hidden = false;
+      else button.disabled = false;
+    }
+  });
+}
+
 function workflowButtons(bug, project) {
   return `
     ${canTakeBug(bug, project)
@@ -213,6 +354,7 @@ function workflowScreen(bug, project)
 {
   if (bug.status === 'REJECTED') return 'S18';
   if (bug.status === 'IN_PROGRESS') return 'S11';
+  if (bug.status === 'IN_REVIEW') return 'S13';
   if (bug.status === 'RETURNED') return 'S15';
 
   if (bug.status === 'OPEN') {
@@ -291,6 +433,8 @@ async function bugCard(bugId,version) {
   const bug=await api('/bugs/'+bugId);const project=await api('/projects/'+bug.projectId);if(version!==renderVersion)return;
   selectedProject=project;document.title=`${bug.code} | BugTrack`;
   const screen = workflowScreen(bug, project);
+  const fixes = await api('/bugs/' + bugId + '/fixes');
+  if (version !== renderVersion) return;
   shell(`<h1>${esc(bug.code)} ${esc(bug.title)}</h1><p class="status-line"><span>Статус: ${labels.status[bug.status]}</span><span>Приоритет: ${labels.priority[bug.priority]}</span></p>
     <div class="card-grid"><dl class="details">${detail('Описание',bug.description)}${detail('Шаги воспроизведения',bug.steps)}${detail('Ожидаемый результат',bug.expected)}${detail('Фактический результат',bug.actual)}${detail('Окружение',bug.environment)}</dl>
     <dl class="details">${detail('Автор',bug.author)}${detail('Серьёзность',labels.severity[bug.severity])}${detail('Исполнитель',bug.assignee || 'Не назначен')}${detail('Проверяющий',bug.reviewer||'Не назначен')}${detail('Целевой релиз',bug.targetReleaseVersion || 'Не выбран')}${detail('Дедлайн',planDate(bug.deadline))}${bug.targetReleaseId ? detail('Мешает выпуску', bug.blocksRelease ? 'Да' : 'Нет') + detail('Основание', bug.basis) : ''}${detail('Создан (Москва)',date(bug.createdAt))}</dl></div>
@@ -298,7 +442,10 @@ async function bugCard(bugId,version) {
       ? `<dl class="details">${detail('Резолюция', rejectionLabels[bug.resolution])}</dl>` : ''}
     ${bug.status === 'REJECTED' && bug.relatedBugId
       ? `<p>Исходный баг: <a href="#bug/${esc(bug.relatedBugId)}">${esc(bug.relatedBugCode)}</a></p>` : ''}
+    ${fixesSection(fixes, bug)}
     <div class="actions">
+      ${canSubmitFix(bug, project)
+        ? `<a class="btn" href="#bug/${bug.id}/submit">Передать исправление</a>` : ''}
       ${workflowButtons(bug, project)}
       ${canConfirmBug(bug, project)
       ? `<a class="btn" href="#bug/${bug.id}/confirm">Подтвердить и запланировать</a>` : ''}
@@ -692,7 +839,9 @@ async function refuseBug(bugId, version) {
 }
 
 async function history(bugId, version) {
-  const [bug, entries] = await Promise.all([api('/bugs/' + bugId), api('/bugs/' + bugId + '/history')]);
+  const [bug, entries, fixes] = await Promise.all([
+    api('/bugs/' + bugId), api('/bugs/' + bugId + '/history'), api('/bugs/' + bugId + '/fixes')
+  ]);
   const project = await api('/projects/' + bug.projectId);
   if (version !== renderVersion) return;
   selectedProject = project;
@@ -705,7 +854,8 @@ async function history(bugId, version) {
     REJECTED: 'отклонил баг',
     TAKEN: 'взял баг в работу',
     REFUSED: 'освободил баг и перевёл его в статус «Открыт»',
-    RESUMED: 'продолжил работу над возвращённым багом'
+    RESUMED: 'продолжил работу над возвращённым багом',
+    FIX_SUBMITTED: 'передал исправление на проверку'
   };
 
   const rows = entries.map(h => `
@@ -718,6 +868,7 @@ async function history(bugId, version) {
     </li>`).join('');
 
   shell(`<h1>История ${esc(bug.code)}</h1>
+    ${fixesSection(fixes, bug)}
     <ul class="history">${rows}</ul>
     <a class="btn secondary" href="#bug/${bugId}">К карточке</a>`, 'history', 'bugs');
 }
@@ -740,6 +891,7 @@ async function render(){
       else if (parts[2] === 'plan') await confirmBug(parts[1], version, true);
       else if (parts[2] === 'reject') await rejectBug(parts[1], version);
       else if (parts[2] === 'refuse') await refuseBug(parts[1], version);
+      else if (parts[2] === 'submit') await submitFix(parts[1], version);
       else await bugCard(parts[1], version);
     }
     else await projects(version);

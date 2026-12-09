@@ -564,4 +564,155 @@ class BugtrackIntegrationTest {
                 .contentType(MediaType.APPLICATION_JSON)
                 .content(json.writeValueAsString(new BugRevisionRequest(returned.revision())))).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("IN_PROGRESS"));
     }
+    BugView workingBug(WorkFixture f) {
+        BugView open = openWorkBug(f, null);
+        return bugService.take(f.developerUserId(), open.id(), new BugRevisionRequest(open.revision()));
+    }
+
+    SubmitFixRequest fixData(BugView bug, UUID releaseId) {
+        return new SubmitFixRequest(bug.revision(), releaseId, "Исправлена проверка данных",
+                List.of("https://github.com/Gravyzz/bugtrack/commit/abc123"));
+    }
+
+    long fixCount(UUID bugId) {
+        return jdbc.queryForObject("select count(*) from fixes where bug_id = ?", Long.class, bugId);
+    }
+
+    @Test void submitsFixThroughHttpAndSavesHistoryAndNotification() throws Exception {
+        WorkFixture f = workFixture();
+        BugView before = workingBug(f);
+        Login developer = login("ivan@example.org");
+        mvc.perform(post("/api/bugs/" + before.id() + "/submit")
+                .cookie(developer.cookie()).header("X-CSRF-Token", developer.csrf())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(fixData(before, f.releaseId()))))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("IN_REVIEW"))
+                .andExpect(jsonPath("$.revision").value(before.revision() + 1));
+        BugView after = bugService.get(f.developerUserId(), before.id());
+        assertThat(after.targetReleaseId()).isEqualTo(before.targetReleaseId());
+        assertThat(after.deadline()).isEqualTo(before.deadline());
+        assertThat(after.assigneeId()).isEqualTo(before.assigneeId());
+        assertThat(activeWorkCount(f.developerMemberId())).isZero();
+        assertThat(bugService.fixes(f.managerUserId(), before.id())).singleElement().satisfies(fix -> {
+            assertThat(fix.ordinal()).isEqualTo(1);
+            assertThat(fix.releaseId()).isEqualTo(f.releaseId());
+            assertThat(fix.accepted()).isNull();
+            assertThat(fix.links()).hasSize(1);
+        });
+        mvc.perform(get("/api/bugs/" + before.id() + "/fixes").cookie(developer.cookie()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$[0].ordinal").value(1));
+        assertThat(jdbc.queryForObject("select count(*) from history_entries where bug_id=? and action='FIX_SUBMITTED'", Long.class, before.id())).isEqualTo(1);
+        assertThat(jdbc.queryForObject("select count(*) from notifications where bug_id=? and recipient_id=? and event='FIX_SUBMITTED'", Long.class, before.id(), f.reviewerMemberId())).isEqualTo(1);
+    }
+
+    @Test void submitRejectsBadFieldsWithoutPartialWrites() {
+        WorkFixture f = workFixture();
+        BugView bug = workingBug(f);
+        List<SubmitFixRequest> invalid = List.of(
+                new SubmitFixRequest(bug.revision(), f.releaseId(), " ", List.of("https://example.org/commit/1")),
+                new SubmitFixRequest(bug.revision(), f.releaseId(), "x".repeat(5001), List.of("https://example.org/commit/1")),
+                new SubmitFixRequest(bug.revision(), f.releaseId(), "Fix", List.of()),
+                new SubmitFixRequest(bug.revision(), f.releaseId(), "Fix", List.of("http://example.org/commit/1")),
+                new SubmitFixRequest(bug.revision(), f.releaseId(), "Fix", Collections.nCopies(21, "https://example.org/commit/1")),
+                new SubmitFixRequest(bug.revision(), null, "Fix", List.of("https://example.org/commit/1")));
+        for (SubmitFixRequest request : invalid) {
+            assertThatThrownBy(() -> bugService.submit(f.developerUserId(), bug.id(), request))
+                    .isInstanceOfSatisfying(ApiException.class, ex -> assertThat(ex.getStatus().value()).isEqualTo(400));
+        }
+        assertThat(fixCount(bug.id())).isZero();
+        assertThat(bugService.get(f.developerUserId(), bug.id()).revision()).isEqualTo(bug.revision());
+        assertThat(jdbc.queryForObject("select count(*) from notifications where bug_id=?", Long.class, bug.id())).isZero();
+    }
+
+    @Test void submitRejectsWrongActorAndReturnedStatus() {
+        WorkFixture f = workFixture();
+        BugView bug = workingBug(f);
+        for (UUID actor : List.of(f.managerUserId(), f.otherUserId())) {
+            assertThatThrownBy(() -> bugService.submit(actor, bug.id(), fixData(bug, f.releaseId())))
+                    .isInstanceOfSatisfying(ApiException.class, ex -> assertThat(ex.getStatus().value()).isEqualTo(403));
+        }
+        jdbc.update("update bugs set status='RETURNED', revision=revision+1 where id=?", bug.id());
+        BugView returned = bugService.get(f.developerUserId(), bug.id());
+        assertThatThrownBy(() -> bugService.submit(f.developerUserId(), bug.id(), fixData(returned, f.releaseId())))
+                .isInstanceOfSatisfying(ApiException.class, ex -> assertThat(ex.getStatus().value()).isEqualTo(409));
+        assertThat(fixCount(bug.id())).isZero();
+    }
+
+    @Test void submitRejectsForeignAndPublishedReleases() {
+        WorkFixture f = workFixture();
+        WorkFixture other = workFixture();
+        BugView bug = workingBug(f);
+        assertThatThrownBy(() -> bugService.submit(f.developerUserId(), bug.id(), fixData(bug, other.releaseId())))
+                .isInstanceOfSatisfying(ApiException.class, ex -> assertThat(ex.getStatus().value()).isEqualTo(400));
+        jdbc.update("update releases set released_at=current_timestamp where id=?", f.releaseId());
+        assertThatThrownBy(() -> bugService.submit(f.developerUserId(), bug.id(), fixData(bug, f.releaseId())))
+                .isInstanceOfSatisfying(ApiException.class, ex -> assertThat(ex.getStatus().value()).isEqualTo(400));
+        assertThat(fixCount(bug.id())).isZero();
+    }
+
+    @Test void submitRejectsInactiveAndDependentReviewer() {
+        WorkFixture f = workFixture();
+        BugView bug = workingBug(f);
+        jdbc.update("update members set active=false where id=?", f.reviewerMemberId());
+        assertThatThrownBy(() -> bugService.submit(f.developerUserId(), bug.id(), fixData(bug, f.releaseId())))
+                .isInstanceOf(ApiException.class);
+        jdbc.update("insert into member_roles(member_id,role) values (?, 'TESTER')", f.developerMemberId());
+        jdbc.update("update bugs set reviewer_id=? where id=?", f.developerMemberId(), bug.id());
+        assertThatThrownBy(() -> bugService.submit(f.developerUserId(), bug.id(), fixData(bug, f.releaseId())))
+                .isInstanceOf(ApiException.class);
+        assertThat(fixCount(bug.id())).isZero();
+    }
+
+    @Test void simultaneousSubmissionsCreateOneAttempt() throws Exception {
+        WorkFixture f = workFixture();
+        BugView bug = workingBug(f);
+        Runnable submit = () -> bugService.submit(f.developerUserId(), bug.id(), fixData(bug, f.releaseId()));
+        assertThat(race(submit, submit)).containsExactlyInAnyOrder(true, false);
+        assertThat(fixCount(bug.id())).isEqualTo(1);
+        assertThat(jdbc.queryForObject("select count(*) from notifications where bug_id=?", Long.class, bug.id())).isEqualTo(1);
+    }
+
+    @Test void newAttemptPreservesPreviousPayload() {
+        WorkFixture f = workFixture();
+        BugView first = workingBug(f);
+        bugService.submit(f.developerUserId(), first.id(), fixData(first, f.releaseId()));
+        // Test fixture only: the real review command belongs to the next task.
+        jdbc.update("update fixes set accepted=false where bug_id=?", first.id());
+        jdbc.update("update bugs set status='RETURNED', revision=revision+1 where id=?", first.id());
+        BugView returned = bugService.get(f.developerUserId(), first.id());
+        BugView resumed = bugService.resume(f.developerUserId(), first.id(), new BugRevisionRequest(returned.revision()));
+        bugService.submit(f.developerUserId(), first.id(), new SubmitFixRequest(resumed.revision(), f.releaseId(), "Вторая попытка",
+                List.of("https://example.org/commit/second")));
+        var fixes = bugService.fixes(f.developerUserId(), first.id());
+        assertThat(fixes).hasSize(2);
+        assertThat(fixes.get(0).ordinal()).isEqualTo(2);
+        assertThat(fixes.get(1).description()).isEqualTo("Исправлена проверка данных");
+        assertThat(fixes.get(1).links()).containsExactly("https://github.com/Gravyzz/bugtrack/commit/abc123");
+    }
+
+    @Test void fixReleaseIsIndependentOfTargetAndCanBeReadAfterPublication() {
+        WorkFixture f = workFixture();
+        BugView bug = workingBug(f);
+        UUID fixRelease = UUID.randomUUID();
+        jdbc.update("insert into releases(id,project_id,version,planned_date) values (?,?,?,?)",
+                fixRelease, f.projectId(), "FIX-2", LocalDate.now().plusDays(40));
+        bugService.submit(f.developerUserId(), bug.id(), fixData(bug, fixRelease));
+        jdbc.update("update releases set released_at=current_timestamp where id=?", fixRelease);
+        assertThat(bugService.get(f.developerUserId(), bug.id()).targetReleaseId()).isEqualTo(f.releaseId());
+        assertThat(bugService.fixes(f.managerUserId(), bug.id()).getFirst().releaseId()).isEqualTo(fixRelease);
+        jdbc.update("update members set active=false where id=?", f.developerMemberId());
+        assertThatThrownBy(() -> bugService.fixes(f.developerUserId(), bug.id())).isInstanceOf(ApiException.class);
+    }
+
+    @Test void submitRejectsStaleRevision() {
+        WorkFixture f = workFixture();
+        BugView bug = workingBug(f);
+        SubmitFixRequest stale = new SubmitFixRequest(bug.revision() - 1, f.releaseId(),
+                "Fix", List.of("https://example.org/commit/1"));
+        assertThatThrownBy(() -> bugService.submit(f.developerUserId(), bug.id(), stale))
+                .isInstanceOfSatisfying(ApiException.class,
+                        ex -> assertThat(ex.getStatus().value()).isEqualTo(409));
+        assertThat(fixCount(bug.id())).isZero();
+        assertThat(bugService.get(f.developerUserId(), bug.id()).status()).isEqualTo(BugStatus.IN_PROGRESS);
+    }
 }
