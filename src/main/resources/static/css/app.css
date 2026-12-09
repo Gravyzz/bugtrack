@@ -97,3 +97,23 @@ dl{margin:0}
   overflow-wrap: anywhere;
   font: inherit;
 }
+
+#submit-fix-form [hidden] { display: none; }
+.fixes { width: 100%; }
+.fix-description { white-space: pre-wrap; overflow-wrap: anywhere; }
+.fix-attempt a { overflow-wrap: anywhere; }
+#submit-fix-form { width: min(640px, 100%); }
+#submit-fix-form { gap: 24px; }
+#submit-fix-form select { height: 64px; }
+#submit-fix-form select { padding: 16px; }
+#submit-fix-form textarea[name="description"] { min-height: 160px; }
+#submit-fix-form textarea[name="links"] { min-height: 160px; }
+#submit-fix-form textarea { padding-top: 24px; }
+#submit-fix-form .actions { gap: 16px; }
+#submit-fix-form .btn { min-height: 40px; }
+#submit-fix-form .btn { padding: 10px 16px; }
+#submit-fix-form .field-error { margin: 6px 12px 0; }
+.fix-attempt { padding: 16px 0; border-top: 1px solid #ece8ef; }
+.fix-attempt h3 { margin: 0 0 12px; }
+.fix-attempt p { margin: 0 0 8px; }
+.fix-attempt ul { padding-left: 24px; }

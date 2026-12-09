@@ -59,6 +59,19 @@ public class BugController {
         return bugs.reject(sessions.requireUser(request),bugId,data);
     }
 
+
+    @PostMapping("/bugs/{bugId}/submit")
+    public BugView submit(@PathVariable UUID bugId,
+                          @Valid @RequestBody SubmitFixRequest data,
+                          HttpServletRequest request) {
+        return bugs.submit(sessions.requireUser(request), bugId, data);
+    }
+
+    @GetMapping("/bugs/{bugId}/fixes")
+    public List<FixView> fixes(@PathVariable UUID bugId, HttpServletRequest request) {
+        return bugs.fixes(sessions.requireUser(request), bugId);
+    }
+
     @PostMapping("/bugs/{bugId}/take")
     public BugView take(
             @PathVariable UUID bugId,
