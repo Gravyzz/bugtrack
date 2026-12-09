@@ -28,6 +28,22 @@ public class Member {
     @Column(name = "role", length = 20)
     private Set<Role> roles;
 
+    @Version
+    private long revision;
+
+    public long getRevision() { return revision; }
+
+    public void changeRoles(Set<Role> nextRoles) {
+        this.roles = new java.util.HashSet<>(nextRoles);
+    }
+
+    public void activate(Set<Role> nextRoles) {
+        this.active = true;
+        changeRoles(nextRoles);
+    }
+
+    public void deactivate() { this.active = false; }
+
     protected Member() {}
 
     public Member(UUID id, User user, Project project, boolean active, Set<Role> roles) {

@@ -149,6 +149,10 @@ public class Bug {
         this.status = BugStatus.OPEN;
     }
 
+    public void replaceReviewer(Member reviewer) {
+        this.reviewer = reviewer;
+    }
+
     public void submit() {
         this.status = BugStatus.IN_REVIEW;
     }

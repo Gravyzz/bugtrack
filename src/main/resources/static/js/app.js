@@ -38,7 +38,7 @@ async function api(path, {method='GET', body}={}) {
 function shell(content, screen='', current='') {
   app.setAttribute('aria-busy','false');
   app.innerHTML=`<div class="shell"><header class="header"><a class="brand" href="#projects">BugTrack</a>
-    ${user?`<nav class="nav" aria-label="Основная навигация"><a href="#projects" ${current==='projects'?'aria-current="page"':''}>Мои проекты</a>${selectedProject?`<a href="#project/${selectedProject.id}" ${current==='bugs'?'aria-current="page"':''}>Баги</a>`:''}</nav><div class="account"><span>${esc(user.name)}</span><button type="button" class="logout" id="logout">Выйти</button></div>`:''}
+    ${user?`<nav class="nav" aria-label="Основная навигация"><a href="#projects" ${current==='projects'?'aria-current="page"':''}>Мои проекты</a>${selectedProject?`<a href="#project/${selectedProject.id}" ${current==='bugs'?'aria-current="page"':''}>Баги</a>`:''}${selectedProject?.myRoles.includes('MANAGER')?`<a href="#project/${selectedProject.id}/settings" ${current==='settings'?'aria-current="page"':''}>Настройки</a>`:''}</nav><div class="account"><span>${esc(user.name)}</span><button type="button" class="logout" id="logout">Выйти</button></div>`:''}
     </header><main id="content" class="content" data-screen="${screen}" tabindex="-1">${content}</main></div>`;
   document.querySelector('#logout')?.addEventListener('click', async event=>{
     if (document.querySelector('#bug-form') && !confirm('Выйти? Черновик формы останется в этом браузере.')) return;
@@ -855,7 +855,8 @@ async function history(bugId, version) {
     TAKEN: 'взял баг в работу',
     REFUSED: 'освободил баг и перевёл его в статус «Открыт»',
     RESUMED: 'продолжил работу над возвращённым багом',
-    FIX_SUBMITTED: 'передал исправление на проверку'
+    FIX_SUBMITTED: 'передал исправление на проверку',
+    MEMBERSHIP_CHANGED: 'изменил назначения из-за изменения участия'
   };
 
   const rows = entries.map(h => `
@@ -873,6 +874,281 @@ async function history(bugId, version) {
     <a class="btn secondary" href="#bug/${bugId}">К карточке</a>`, 'history', 'bugs');
 }
 
+
+function teamRoleField(selected = ['DEVELOPER']) {
+  const values = Object.keys(labels.role);
+  const variants = {};
+  for (let mask = 1; mask < (1 << values.length); mask++) {
+    const roles = values.filter((_, i) => mask & (1 << i));
+    variants[roles.slice().sort().join(',')] = roles.map(r => labels.role[r]).join(', ');
+  }
+  return field('roles', 'Роли', {
+    items: variants, value: selected.slice().sort().join(','), required: true
+  });
+}
+
+function selectedTeamRoles(form) {
+  return form.elements.namedItem('roles').value.split(',');
+}
+
+async function teamProject(projectId, version) {
+  const project = await api('/projects/' + projectId);
+  if (version !== renderVersion) return null;
+  if (!project.myRoles.includes('MANAGER')) {
+    throw new ApiError(403, {message: 'Управлять участниками может только руководитель.'});
+  }
+  selectedProject = project;
+  return project;
+}
+
+async function teamSettings(projectId, version) {
+  const project = await teamProject(projectId, version);
+  if (!project) return;
+  const releases = await api('/projects/' + projectId + '/releases');
+  if (version !== renderVersion) return;
+  document.title = 'Настройки проекта | BugTrack';
+  shell(`<h1>Настройки проекта</h1>
+    <p>Участники</p>
+    <p>${project.members.map(m =>
+      `${esc(m.name)} — ${m.roles.map(r => esc(labels.role[r])).join(', ')}.`
+    ).join(' ')}</p>
+    <div class="actions">
+      <a class="btn" href="#project/${projectId}/invite">Пригласить участника</a>
+      <a class="btn secondary" href="#project/${projectId}/remove-member">Исключить участника</a>
+      <a class="btn secondary" href="#project/${projectId}/member-roles">Изменить роли</a>
+    </div>
+    <p>Релизы</p>
+    ${releases.length ? releases.map(r =>
+      `<p>${esc(r.version)} — ${planDate(r.plannedDate)}, ${r.released ? 'выпущен' : 'не выпущен'}.</p>`
+    ).join('') : '<p>Релизы пока не добавлены.</p>'}
+    <a class="btn secondary" href="#project/${projectId}">К багам</a>`, 'S05', 'settings');
+}
+
+async function teamInvitations(projectId, version) {
+  if (!await teamProject(projectId, version)) return;
+  const invites = await api('/projects/' + projectId + '/invitations');
+  if (version !== renderVersion) return;
+  document.title = 'Приглашение участника | BugTrack';
+  shell(`<h1>Приглашение участника</h1>
+    <p>Ссылка действует семь дней с момента создания.</p>
+    <p>Приглашённый входит в свой аккаунт и подтверждает вступление.
+       Отозванная или истёкшая ссылка не добавляет участника.</p>
+    <form class="form" id="invite-form" novalidate>
+      ${teamRoleField()}
+      <p class="message" role="alert" tabindex="-1"></p>
+      <button class="btn" type="submit">Создать приглашение</button>
+    </form>
+    <section class="team-stack" id="created-invite" aria-live="polite"></section>
+    <section class="team-stack" id="invites"></section>
+    <a class="btn secondary" href="#project/${projectId}/settings">К настройкам</a>`, 'S19', 'settings');
+
+  const form = document.querySelector('#invite-form');
+  const box = document.querySelector('#invites');
+  let freshId = null;
+  const draw = () => {
+    box.innerHTML = invites.map(i => `
+      <div class="team-stack">
+        <p>${i.roles.map(r => esc(labels.role[r])).join(', ')}.
+           Создано: ${date(i.createdAt)}. Действует до: ${date(i.expiresAt)}.</p>
+        ${i.revoked ? '<p>Приглашение отозвано.</p>' :
+          new Date(i.expiresAt) <= new Date() ? '<p>Срок действия истёк.</p>' :
+          `<button class="btn" type="button" data-revoke="${i.id}">Отозвать приглашение</button>`}
+      </div>`).join('');
+  };
+  draw();
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = form.querySelector('button');
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      const invite = await api('/projects/' + projectId + '/invitations', {
+        method: 'POST', body: {roles: selectedTeamRoles(form)}
+      });
+      if (version !== renderVersion) return;
+      freshId = invite.id;
+      const link = new URL(location.pathname, location.origin);
+      link.hash = 'invite/' + invite.token;
+      document.querySelector('#created-invite').innerHTML = `
+        <p>Ссылка создана ${date(invite.createdAt)}, действует до ${date(invite.expiresAt)}.</p>
+        <div class="field"><label for="invite-link">Ссылка приглашения</label>
+          <input id="invite-link" readonly value="${esc(link.href)}"></div>
+        <p>Скопируйте ссылку. После обновления страницы она не показывается повторно.</p>`;
+      document.querySelector('#invite-link').addEventListener('click', e => e.target.select());
+      invites.unshift(invite);
+      form.elements.namedItem('roles').disabled = true;
+      button.hidden = true;
+      form.querySelector('[role=alert]').textContent = '';
+      draw();
+    } catch (error) {
+      if (version !== renderVersion) return;
+      if (error.status === 401) handleError(error);
+      else formErrors(error, form);
+    } finally { button.disabled = false; }
+  });
+  box.addEventListener('click', async event => {
+    const button = event.target.closest('[data-revoke]');
+    if (!button || button.disabled) return;
+    if (!confirm('Отозвать приглашение? По этой ссылке больше нельзя будет вступить.')) return;
+    button.disabled = true;
+    try {
+      await api(`/projects/${projectId}/invitations/${button.dataset.revoke}/revoke`, {method: 'POST'});
+      if (version !== renderVersion) return;
+      invites.find(i => i.id === button.dataset.revoke).revoked = true;
+      if (freshId === button.dataset.revoke) document.querySelector('#created-invite').innerHTML = '';
+      draw();
+    } catch (error) {
+      if (version === renderVersion) { handleError(error); button.disabled = false; }
+    }
+  });
+}
+
+async function acceptTeamInvitation(token, version) {
+  selectedProject = null;
+  const invitation = await api('/invitations/' + encodeURIComponent(token));
+  if (version !== renderVersion) return;
+  document.title = 'Вступление в проект | BugTrack';
+  shell(`<h1>Приглашение в проект ${esc(invitation.projectName)}</h1>
+    <p>Роли: ${invitation.roles.map(r => esc(labels.role[r])).join(', ')}.</p>
+    <p>Действует до ${date(invitation.expiresAt)}.</p>
+    <p>Вы вошли как ${esc(user.name)}.
+       Если вы уже участвуете в проекте, ваши роли сохранятся.</p>
+    <button class="btn" id="accept-invite" type="button">Подтвердить вступление</button>
+    <a class="btn secondary" href="#projects">Мои проекты</a>`, 'S19');
+  document.querySelector('#accept-invite').addEventListener('click', async event => {
+    const button = event.currentTarget;
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      const result = await api('/invitations/' + encodeURIComponent(token) + '/accept', {method: 'POST'});
+      if (version === renderVersion) location.hash = 'project/' + result.projectId;
+    } catch (error) {
+      if (version === renderVersion) { handleError(error); button.disabled = false; }
+    }
+  });
+}
+
+async function changeTeamMember(projectId, version, removing) {
+  const project = await teamProject(projectId, version);
+  if (!project) return;
+  const team = await api('/projects/' + projectId + '/members');
+  if (version !== renderVersion) return;
+  const title = removing ? 'Исключение участника' : 'Изменение ролей';
+  document.title = title + ' | BugTrack';
+  shell(`<h1>${title}</h1>
+    <p id="member-impact" aria-live="polite"></p>
+    <p>Авторство и история сохранятся. Нельзя исключить последнего руководителя
+       или снять его роль. Для передачи проверок необходима допустимая замена.</p>
+    <form class="form team-member-form" id="member-form" novalidate>
+      ${field('memberId', 'Участник', {required: true,
+        items: Object.fromEntries(team.map(m => [m.id,
+          m.name + ', ' + m.roles.map(r => labels.role[r]).join(', ')]))})}
+      ${removing ? field('reason', 'Причина', {rows: true, required: true, max: 2000}) : teamRoleField()}
+      <div class="team-stack" id="review-replacements"></div>
+      <p class="message" role="alert" tabindex="-1"></p>
+      <div class="actions"><button class="btn" type="submit" disabled>${removing ? 'Исключить участника' : 'Сохранить роли'}</button></div>
+      <div class="actions"><a class="btn secondary" href="#project/${projectId}/settings">Отмена</a></div>
+    </form>`, removing ? 'S20' : 'S05', 'settings');
+  const form = document.querySelector('#member-form');
+  const button = form.querySelector('[type=submit]');
+  const memberSelect = form.elements.namedItem('memberId');
+  let impact = null;
+  let requestNumber = 0;
+  let saving = false;
+
+  function showImpact() {
+    if (!impact) return;
+    const roles = removing ? [] : selectedTeamRoles(form);
+    const losesDeveloper = removing ||
+      impact.member.roles.includes('DEVELOPER') && !roles.includes('DEVELOPER');
+    const losesReviewer = removing ||
+      impact.member.roles.some(r => ['TESTER', 'MANAGER'].includes(r)) &&
+      !roles.some(r => ['TESTER', 'MANAGER'].includes(r));
+    const freed = losesDeveloper ? impact.bugs.filter(b => b.assignee) : [];
+    document.querySelector('#member-impact').textContent = freed.length
+      ? 'Будут открыты без исполнителя: ' + freed.map(b => b.code).join(', ') +
+        '. Если баг на проверке, попытка прервётся; потребуется новая.'
+      : 'Назначения исполнителя сохранятся.';
+    const reviewBugs = losesReviewer ? impact.bugs.filter(b => b.reviewer) : [];
+    document.querySelector('#review-replacements').innerHTML = reviewBugs.length
+      ? reviewBugs.map(b => {
+          const candidates = team.filter(m => m.id !== impact.member.id && m.id !== b.assigneeId &&
+            m.roles.some(r => ['TESTER', 'MANAGER'].includes(r)));
+          return field('replacement-' + b.bugId, 'Замена проверяющего — ' + esc(b.code), {
+            required: true, items: {'': 'Выберите замену',
+              ...Object.fromEntries(candidates.map(m => [m.id, m.name]))}
+          });
+        }).join('')
+      : '<div class="field"><label for="no-replacement">Замена проверяющего</label><select id="no-replacement" disabled><option>Не требуется</option></select></div>';
+  }
+
+  async function loadImpact() {
+    const request = ++requestNumber;
+    impact = null;
+    button.disabled = true;
+    const memberId = memberSelect.value;
+    try {
+      const result = await api(`/projects/${projectId}/members/${memberId}/impact`);
+      if (version !== renderVersion || request !== requestNumber) return;
+      impact = result;
+      if (!removing) form.elements.namedItem('roles').value =
+        result.member.roles.slice().sort().join(',');
+      showImpact();
+      button.disabled = false;
+    } catch (error) {
+      if (version === renderVersion && request === requestNumber) handleError(error);
+    }
+  }
+  memberSelect.addEventListener('change', loadImpact);
+  if (!removing) form.elements.namedItem('roles').addEventListener('change', showImpact);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (saving || !impact || button.disabled) return;
+    const replacements = {};
+    for (const select of form.querySelectorAll('select[name^="replacement-"]')) {
+      if (!select.value) {
+        formErrors(new ApiError(400, {message: 'Выберите замену для каждой проверки.'}), form);
+        select.focus();
+        return;
+      }
+      replacements[select.name.slice('replacement-'.length)] = select.value;
+    }
+    const body = {expectedRevision: impact.member.revision, replacements};
+    if (removing) {
+      body.reason = form.elements.namedItem('reason').value.trim();
+      if (!body.reason) {
+        formErrors(new ApiError(400, {message: 'Укажите причину исключения.',
+          fields: {reason: 'Укажите причину'}}), form);
+        return;
+      }
+      if (!confirm('Исключить ' + impact.member.name + ' из проекта?')) return;
+    } else body.roles = selectedTeamRoles(form);
+    saving = true;
+    const memberId = impact.member.id;
+    form.querySelectorAll('input,select,textarea,button').forEach(el => el.disabled = true);
+    try {
+      await api(`/projects/${projectId}/members/${memberId}/${removing ? 'remove' : 'roles'}`, {
+        method: removing ? 'POST' : 'PUT', body
+      });
+      if (version !== renderVersion) return;
+      location.hash = memberId === project.myMemberId
+        ? 'projects' : 'project/' + projectId + '/settings';
+    } catch (error) {
+      if (version !== renderVersion) return;
+      form.querySelectorAll('input,select,textarea,button').forEach(el => el.disabled = false);
+      if (error.status === 401) handleError(error);
+      else {
+        formErrors(error, form);
+        if (error.status === 409) {
+          form.querySelector('[role=alert]').textContent +=
+            ' Обновите страницу и заново проверьте назначения.';
+        }
+      }
+    } finally { saving = false; }
+  });
+  await loadImpact();
+}
+
 function handleError(error){
   if(error.status===401){user=null;selectedProject=null;login('Сеанс завершён. Войдите снова.');}
   else showPageError(error.message);
@@ -884,7 +1160,16 @@ async function render(){
   const parts=location.hash.slice(1).split('/');
   shell('<p role="status">Загрузка…</p>');
   try{
-    if(parts[0]==='project'&&parts[1]){if(parts[2]==='new')await newBug(parts[1],version);else await bugList(parts[1],version);}
+    if (parts[0] === 'invite' && parts[1]) {
+      await acceptTeamInvitation(parts[1], version);
+    } else if (parts[0] === 'project' && parts[1]) {
+      if (parts[2] === 'new') await newBug(parts[1], version);
+      else if (parts[2] === 'settings') await teamSettings(parts[1], version);
+      else if (parts[2] === 'invite') await teamInvitations(parts[1], version);
+      else if (parts[2] === 'remove-member') await changeTeamMember(parts[1], version, true);
+      else if (parts[2] === 'member-roles') await changeTeamMember(parts[1], version, false);
+      else await bugList(parts[1], version);
+    } // S20: участники и роли подключены
     else if (parts[0] === 'bug' && parts[1]) {
       if (parts[2] === 'history') await history(parts[1], version);
       else if (parts[2] === 'confirm') await confirmBug(parts[1], version);
