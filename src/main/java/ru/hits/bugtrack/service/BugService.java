@@ -18,7 +18,7 @@ import jakarta.persistence.PersistenceContext;
 @Service
 public class BugService {
     private final FixRepository fixes;
-    private final org.springframework.jdbc.core.JdbcTemplate jdbc;
+    private final NotificationService notifications;
     private final BugRepository bugs;
     private final ProjectRepository projects;
     private final HistoryEntryRepository history;
@@ -29,9 +29,9 @@ public class BugService {
     public BugService(BugRepository bugs, ProjectRepository projects,
                       HistoryEntryRepository history, ProjectService access, ReleaseRepository releases,
                       MemberRepository members, FixRepository fixes,
-                      org.springframework.jdbc.core.JdbcTemplate jdbc) {
+                      NotificationService notifications) {
         this.fixes = fixes;
-        this.jdbc = jdbc;
+        this.notifications = notifications;
         this.bugs = bugs;
         this.projects = projects;
         this.history = history;
@@ -51,8 +51,9 @@ public class BugService {
             data.steps().strip(), data.expected().strip(), data.actual().strip(),
             data.environment() == null ? null : data.environment().strip(),
             data.severity(), data.priority(), BugStatus.NEW, 0, now);
-        bugs.save(bug);
+        bugs.saveAndFlush(bug);
         history.save(new HistoryEntry(UUID.randomUUID(), bug, actor, now, "CREATED", "status", null, "NEW", null));
+        notifications.emit(bug, "CREATED", null);
         return view(bug);
     }
 
@@ -101,7 +102,7 @@ public class BugService {
                 .filter(candidate -> !candidate.isReleased())
                 .orElseThrow(() -> ApiException.validation("targetReleaseId", "Выберете невыпущенный релиз этого проекта."));
         LocalDate today = LocalDate.now(ZoneId.of("Europe/Moscow"));
-        if (data.deadline().isBefore(today) ||
+        if ((data.deadline().isBefore(today) && (from != null || !data.deadline().equals(bug.getDeadline()))) ||
                 data.deadline().isAfter(release.getPlannedDate())) {
             throw ApiException.validation("deadline", "Дедлайн должен быть от сегодня до даты релиза включительно");
         }
@@ -124,7 +125,7 @@ public class BugService {
         Member previousAssignee = bug.getAssignee();
         if (active && (previousAssignee == null || !previousAssignee.getId().equals(assignee.getId()))) {
             members.lockById(assignee.getId()).orElseThrow(ApiException::notFound);
-            long activeCount = bugs.countByassigneeIdAndStatusInAndIdNot(assignee.getId(),List.of(BugStatus.IN_PROGRESS, BugStatus.RETURNED), bugId);
+            long activeCount = bugs.countByPlan_AssigneeIdAndStatusInAndIdNot(assignee.getId(),List.of(BugStatus.IN_PROGRESS, BugStatus.RETURNED), bugId);
             if (activeCount >= 3) {
                 throw ApiException.validation("assigneeId", "У исполнителя уже три активных бага");
             }
@@ -147,8 +148,9 @@ public class BugService {
                 restoring ? "RESTORED" : from == null ? "PLAN_UPDATED" : "CONFIRMED",
                 from == null ? "plan" : "status",
                 before,
-                from == null ? planSnapshot(bug) : "OPEN",
+                from == null ? planSnapshot(bug) : "OPEN: " + planSnapshot(bug),
                 restoring ? reason : basis));
+        notifications.emit(bug, restoring ? "RESTORED" : from == null ? "PLAN_UPDATED" : "CONFIRMED", previousAssignee);
         return view(bug);
     }
 
@@ -160,9 +162,9 @@ public class BugService {
     @Transactional
     public BugView reopen(UUID actorId, UUID bugId, RepeatBugRequest data) {
         UUID projectId = bugs.findProjectId(bugId).orElseThrow(ApiException::notFound);
+        projects.lockById(projectId).orElseThrow(ApiException::notFound);
         Member actor = access.requireMember(actorId, projectId);
         if (!actor.canReview()) throw ApiException.forbidden();
-        projects.lockById(projectId).orElseThrow(ApiException::notFound);
         Bug bug = bugs.findById(bugId).orElseThrow(ApiException::notFound);
         Release fixed = requireClosedRelease(bug, data.expectedRevision());
         if (fixed.isReleased()) throw ApiException.conflict("После выпуска создайте новый связанный баг.");
@@ -171,15 +173,16 @@ public class BugService {
         flushBug();
         history.save(new HistoryEntry(UUID.randomUUID(), bug, actor, Instant.now(), "REOPENED", "status",
             "CLOSED: " + fixed.getVersion(), "OPEN", data.reason().strip()));
+        notifications.emit(bug, "REOPENED", null);
         return view(bug);
     }
 
     @Transactional
     public BugView reportRecurrence(UUID actorId, UUID bugId, RepeatBugRequest data) {
         UUID projectId = bugs.findProjectId(bugId).orElseThrow(ApiException::notFound);
+        Project project = projects.lockById(projectId).orElseThrow(ApiException::notFound);
         Member actor = access.requireMember(actorId, projectId);
         if (!actor.canCreateBug()) throw ApiException.forbidden();
-        Project project = projects.lockById(projectId).orElseThrow(ApiException::notFound);
         Bug original = bugs.findById(bugId).orElseThrow(ApiException::notFound);
         if (!requireClosedRelease(original, data.expectedRevision()).isReleased()) {
             throw ApiException.conflict("Релиз ещё не выпущен. Переоткройте исходный баг.");
@@ -191,9 +194,10 @@ public class BugService {
             original.getExpected(), original.getActual(), original.getEnvironment(), original.getSeverity(),
             original.getPriority(), BugStatus.NEW, 0, now);
         recurrence.linkRecurrence(original);
-        bugs.save(recurrence);
+        bugs.saveAndFlush(recurrence);
         history.save(new HistoryEntry(UUID.randomUUID(), recurrence, actor, now, "RECURRENCE_REPORTED",
             "relatedBug", null, bugCode(original), data.reason().strip()));
+        notifications.emit(recurrence, "CREATED", null);
         return view(recurrence);
     }
 
@@ -260,6 +264,7 @@ public class BugService {
         history.save(new HistoryEntry(UUID.randomUUID(), bug, actor, Instant.now(),
                 "REJECTED", "status", "NEW", "REJECTED",
                 decision + "\n" + data.reason().strip()));
+        notifications.emit(bug, "REJECTED", null);
         return view(bug);
     }
     private Bug findDuplicateTarget(Project project, UUID bugId, String rawCode) {
@@ -313,7 +318,7 @@ public class BugService {
 
         requireIndependentReviewer(bug,actor);
 
-        long activeCount = bugs.countByassigneeIdAndStatusInAndIdNot(
+        long activeCount = bugs.countByPlan_AssigneeIdAndStatusInAndIdNot(
                 actor.getId(),
                 ACTIVE_WORK_STATUSES,
                 bug.getId());
@@ -334,6 +339,7 @@ public class BugService {
                 "Исполнитель" + memberName(previousAssignee) + "->" + memberName(actor)
         );
 
+        notifications.emit(bug, "TAKEN", previousAssignee);
         return view(bug);
     }
 
@@ -376,6 +382,7 @@ public class BugService {
                 reason + "\nИсполнитель: " + memberName(previousAssignee) + "-> -"
         );
 
+        notifications.emit(bug, "REFUSED", null);
         return view(bug);
     }
 
@@ -451,11 +458,41 @@ public class BugService {
         flushBug();
         recordStatusChange(bug, actor, "FIX_SUBMITTED", BugStatus.IN_PROGRESS,
                 BugStatus.IN_REVIEW, "Попытка №" + ordinal + ", релиз " + release.getVersion());
-        jdbc.update("""
-                INSERT INTO notifications(id, recipient_id, bug_id, event, created_at, is_read)
-                VALUES (?, ?, ?, ?, ?, false)
-                """, UUID.randomUUID(), bug.getReviewer().getId(), bugId,
-                "FIX_SUBMITTED", java.sql.Timestamp.from(now));
+        notifications.emit(bug, "FIX_SUBMITTED", null);
+        return view(bug);
+    }
+
+    @Transactional
+    public BugView review(UUID userId, UUID bugId, ReviewFixRequest data) {
+        WorkContext context = lockWorkContext(userId, bugId);
+        Member actor = context.actor();
+        Bug bug = context.bug();
+        Member assignee = bug.getAssignee();
+        if (!actor.canReview() || bug.getReviewer() == null || !actor.getId().equals(bug.getReviewer().getId())
+                || assignee == null || actor.getUser().getId().equals(assignee.getUser().getId())) {
+            throw ApiException.forbidden();
+        }
+        requireRevision(bug, data.expectedRevision());
+        if (bug.getStatus() != BugStatus.IN_REVIEW) {
+            throw ApiException.conflict("Баг не находится на проверке");
+        }
+        Fix attempt = fixes.findByBugIdOrderByOrdinalDesc(bugId).stream().findFirst()
+                .orElseThrow(() -> ApiException.conflict("Текущая попытка не найдена"));
+        if (!attempt.getId().equals(data.attemptId()) || attempt.getAccepted() != null) {
+            throw ApiException.conflict("Проверить можно только текущую попытку без решения");
+        }
+        String reason = data.reason() == null ? "" : data.reason().strip();
+        if (!data.accepted() && reason.isEmpty()) {
+            throw ApiException.validation("reason", "Укажите причину возврата");
+        }
+        attempt.decide(actor, data.accepted(), reason.isEmpty() ? null : reason, Instant.now());
+        if (data.accepted()) bug.acceptFix(attempt.getRelease());
+        else bug.returnFix();
+        flushBug();
+        String event = data.accepted() ? "FIX_ACCEPTED" : "RETURNED";
+        recordStatusChange(bug, actor, event, BugStatus.IN_REVIEW, bug.getStatus(),
+                "Попытка №" + attempt.getOrdinal() + (reason.isEmpty() ? "" : ": " + reason));
+        notifications.emit(bug, event, null);
         return view(bug);
     }
 
@@ -487,7 +524,8 @@ public class BugService {
         return fixes.findByBugIdOrderByOrdinalDesc(bugId).stream().map(f -> new FixView(
                 f.getId(), f.getOrdinal(), f.getRelease().getId(), f.getRelease().getVersion(),
                 f.getAuthor().getUser().getName(), f.getDescription(), f.getLinks(),
-                f.getSubmittedAt(), f.getAccepted())).toList();
+                f.getSubmittedAt(), f.getAccepted(), f.getReviewer() == null ? null : f.getReviewer().getUser().getName(),
+                f.getReviewedAt(), f.getReviewComment())).toList();
     }
 
     private WorkContext lockWorkContext(UUID actorId, UUID bugId) {
@@ -568,7 +606,7 @@ public class BugService {
         if (page < 0 || page > 100000) throw new ApiException(org.springframework.http.HttpStatus.BAD_REQUEST, "VALIDATION", "Некорректная страница.");
         Specification<Bug> spec = (root, q, cb) -> cb.equal(root.get("project").get("id"), projectId);
         if (status != null) spec = spec.and((root, q, cb) -> cb.equal(root.get("status"), status));
-        if (priority != null) spec = spec.and((root, q, cb) -> cb.equal(root.get("priority"), priority));
+        if (priority != null) spec = spec.and((root, q, cb) -> cb.equal(root.get("plan").get("priority"), priority));
         if (query != null && !query.isBlank()) {
             if (query.length() > 200) throw new ApiException(org.springframework.http.HttpStatus.BAD_REQUEST, "VALIDATION", "Поисковая строка слишком длинная.");
             String text = query.strip().toLowerCase(Locale.ROOT);

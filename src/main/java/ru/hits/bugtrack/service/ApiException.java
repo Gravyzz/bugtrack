@@ -1,6 +1,7 @@
 package ru.hits.bugtrack.service;
 
 import org.hibernate.exception.ConstraintViolationException;
+import org.postgresql.util.PSQLException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 
@@ -43,8 +44,12 @@ public class ApiException extends RuntimeException {
     static RuntimeException duplicateField(DataIntegrityViolationException error, String constraint,
                                            String field, String message) {
         for (Throwable cause = error.getCause(); cause != null; cause = cause.getCause()) {
-            if (cause instanceof ConstraintViolationException violation
-                && constraint.equals(violation.getConstraintName())) {
+            boolean hibernateMatch = cause instanceof ConstraintViolationException violation
+                    && constraint.equals(violation.getConstraintName());
+            boolean postgresMatch = cause instanceof PSQLException postgres && "23505".equals(postgres.getSQLState())
+                    && postgres.getServerErrorMessage() != null
+                    && constraint.equals(postgres.getServerErrorMessage().getConstraint());
+            if (hibernateMatch || postgresMatch) {
                 return new ApiException(HttpStatus.CONFLICT, "CONFLICT", message, Map.of(field, message));
             }
         }

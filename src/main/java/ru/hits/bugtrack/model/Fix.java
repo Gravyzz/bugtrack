@@ -58,6 +58,16 @@ public class Fix {
         this.submittedAt = submittedAt;
     }
 
+    public void decide(Member reviewer, boolean accepted, String reason, Instant now) {
+        this.reviewer = reviewer;
+        this.accepted = accepted;
+        this.reviewComment = reason;
+        this.reviewedAt = now;
+    }
+
+    public Member getReviewer() { return reviewer; }
+    public Instant getReviewedAt() { return reviewedAt; }
+    public String getReviewComment() { return reviewComment; }
     public UUID getId() { return id; }
     public Member getAuthor() { return author; }
     public Release getRelease() { return release; }

@@ -229,7 +229,7 @@ class BugtrackIntegrationTest {
     }
 
     long activeWorkCount(UUID memberId) {
-        return bugs.countByassigneeIdAndStatusInAndIdNot(
+        return bugs.countByPlan_AssigneeIdAndStatusInAndIdNot(
                 memberId,
                 List.of(BugStatus.IN_PROGRESS, BugStatus.RETURNED), new UUID(0,0)
         );
@@ -822,7 +822,7 @@ class BugtrackIntegrationTest {
             .andExpect(jsonPath("$[?(@.action == 'DESCRIPTION_EDITED' && @.after == 'Новое описание')]").isNotEmpty())
             .andExpect(jsonPath("$[?(@.action == 'COMMENT_ADDED' && @.comment == 'Нашёл пример')]").isNotEmpty());
     }
-}
+
     BugView workingBug(WorkFixture f) {
         BugView open = openWorkBug(f, null);
         return bugService.take(f.developerUserId(), open.id(), new BugRevisionRequest(open.revision()));
@@ -880,7 +880,7 @@ class BugtrackIntegrationTest {
         }
         assertThat(fixCount(bug.id())).isZero();
         assertThat(bugService.get(f.developerUserId(), bug.id()).revision()).isEqualTo(bug.revision());
-        assertThat(jdbc.queryForObject("select count(*) from notifications where bug_id=?", Long.class, bug.id())).isZero();
+        assertThat(jdbc.queryForObject("select count(*) from notifications where bug_id=? and event='FIX_SUBMITTED'", Long.class, bug.id())).isZero();
     }
 
     @Test void submitRejectsWrongActorAndReturnedStatus() {
@@ -928,7 +928,7 @@ class BugtrackIntegrationTest {
         Runnable submit = () -> bugService.submit(f.developerUserId(), bug.id(), fixData(bug, f.releaseId()));
         assertThat(race(submit, submit)).containsExactlyInAnyOrder(true, false);
         assertThat(fixCount(bug.id())).isEqualTo(1);
-        assertThat(jdbc.queryForObject("select count(*) from notifications where bug_id=?", Long.class, bug.id())).isEqualTo(1);
+        assertThat(jdbc.queryForObject("select count(*) from notifications where bug_id=? and event='FIX_SUBMITTED'", Long.class, bug.id())).isEqualTo(1);
     }
 
     @Test void newAttemptPreservesPreviousPayload() {
@@ -1092,15 +1092,20 @@ class BugtrackIntegrationTest {
     }
 
     @Test
-    void removingDeveloperRoleFreesBugAndStaleMembershipVersionFails() {
+    void removingDeveloperRoleRequiresReassignmentAndStaleMembershipVersionFails() {
         WorkFixture f = workFixture();
         BugView bug = openWorkBug(f, f.developerMemberId());
         bugService.take(f.developerUserId(), bug.id(), new BugRevisionRequest(bug.revision()));
         long originalRevision = teamMember(f, f.developerMemberId()).revision();
+        assertThatThrownBy(() -> teamService.changeRoles(f.managerUserId(), f.projectId(), f.developerMemberId(),
+                new ru.hits.bugtrack.dto.TeamDtos.ChangeMemberRequest(originalRevision, Set.of(Role.TESTER), Map.of())))
+                .isInstanceOf(ApiException.class);
+        var current = bugService.get(f.managerUserId(), bug.id());
+        assertThat(current.assigneeId()).isEqualTo(f.developerMemberId());
+        bugService.updatePlan(f.managerUserId(), bug.id(), workPlan(f, current.revision(), f.otherMemberId()));
         var changed = teamService.changeRoles(f.managerUserId(), f.projectId(), f.developerMemberId(),
                 new ru.hits.bugtrack.dto.TeamDtos.ChangeMemberRequest(originalRevision, Set.of(Role.TESTER), Map.of()));
-        assertThat(changed.revision()).isGreaterThan(0);
-        assertThat(bugService.get(f.managerUserId(), bug.id()).assigneeId()).isNull();
+        assertThat(changed.revision()).isGreaterThan(originalRevision);
         assertThatThrownBy(() -> teamService.changeRoles(f.managerUserId(), f.projectId(), f.developerMemberId(),
                 new ru.hits.bugtrack.dto.TeamDtos.ChangeMemberRequest(originalRevision, Set.of(Role.DEVELOPER), Map.of())))
                 .isInstanceOf(ApiException.class);
@@ -1167,4 +1172,155 @@ class BugtrackIntegrationTest {
                 .andExpect(status().isOk()).andExpect(jsonPath("$.token").isString());
     }
 
+    @Autowired ru.hits.bugtrack.service.NotificationService notificationService;
+    @Autowired ru.hits.bugtrack.service.InsightService insightService;
+    @Autowired ru.hits.bugtrack.service.BugReminderWorker reminderWorker;
+
+    @Test
+    void notificationsAreDeduplicatedAndPlanReassignmentNotifiesBoth() {
+        WorkFixture f = workFixture();
+        BugView bug = openWorkBug(f, f.developerMemberId());
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM notifications WHERE bug_id=? AND event='CREATED'", Long.class, bug.id())).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT recipient_id FROM notifications WHERE bug_id=? AND event='CONFIRMED'", UUID.class, bug.id())).isEqualTo(f.developerMemberId());
+        bugService.updatePlan(f.managerUserId(), bug.id(), workPlan(f, bug.revision(), f.otherMemberId()));
+        assertThat(jdbc.queryForList("SELECT recipient_id FROM notifications WHERE bug_id=? AND event='PLAN_UPDATED'", UUID.class, bug.id()))
+                .containsExactlyInAnyOrder(f.developerMemberId(), f.otherMemberId());
+    }
+
+    @Test
+    void confirmationWithoutAssigneeNotifiesActiveDevelopers() {
+        WorkFixture f = workFixture();
+        jdbc.update("UPDATE members SET active=false WHERE id=?", f.otherMemberId());
+        BugView bug = openWorkBug(f, null);
+        assertThat(jdbc.queryForList("SELECT recipient_id FROM notifications WHERE bug_id=? AND event='CONFIRMED'", UUID.class, bug.id()))
+                .containsExactly(f.developerMemberId());
+    }
+
+    @Test
+    void failedActionDoesNotCreateNotifications() {
+        WorkFixture f = workFixture();
+        BugView bug = openWorkBug(f, f.developerMemberId());
+        long before = jdbc.queryForObject("SELECT count(*) FROM notifications WHERE bug_id=?", Long.class, bug.id());
+        assertThatThrownBy(() -> bugService.take(f.developerUserId(), bug.id(), new BugRevisionRequest(bug.revision() + 1)))
+                .isInstanceOf(ApiException.class);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM notifications WHERE bug_id=?", Long.class, bug.id())).isEqualTo(before);
+    }
+
+    @Test
+    void notificationOwnershipAndRevokedAccessAreChecked() throws Exception {
+        WorkFixture f = workFixture();
+        BugView bug = openWorkBug(f, f.developerMemberId());
+        UUID notification = jdbc.queryForObject("SELECT id FROM notifications WHERE bug_id=? AND event='CONFIRMED'", UUID.class, bug.id());
+        Login other = login("observer@example.org");
+        mvc.perform(post("/api/notifications/" + notification + "/open").cookie(other.cookie())
+                .header("X-CSRF-Token", other.csrf())).andExpect(status().isNotFound());
+        assertThat(jdbc.queryForObject("SELECT is_read FROM notifications WHERE id=?", Boolean.class, notification)).isFalse();
+        Login developer = login("ivan@example.org");
+        mvc.perform(post("/api/notifications/" + notification + "/open").cookie(developer.cookie())
+                .header("X-CSRF-Token", developer.csrf())).andExpect(status().isOk()).andExpect(jsonPath("$.bugId").value(bug.id().toString()));
+        assertThat(jdbc.queryForObject("SELECT is_read FROM notifications WHERE id=?", Boolean.class, notification)).isTrue();
+        jdbc.update("UPDATE members SET active=false WHERE id=?", f.developerMemberId());
+        mvc.perform(post("/api/notifications/" + notification + "/open").cookie(developer.cookie())
+                .header("X-CSRF-Token", developer.csrf())).andExpect(status().isNotFound());
+        mvc.perform(get("/api/bugs/" + bug.id()).cookie(developer.cookie())).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void readAllOnlyChangesOwnNotifications() {
+        WorkFixture f = workFixture();
+        BugView bug = openWorkBug(f, f.developerMemberId());
+        notificationService.readAll(f.developerUserId());
+        assertThat(jdbc.queryForObject("SELECT is_read FROM notifications WHERE bug_id=? AND event='CONFIRMED'", Boolean.class, bug.id())).isTrue();
+        assertThat(jdbc.queryForObject("SELECT is_read FROM notifications WHERE bug_id=? AND event='CREATED'", Boolean.class, bug.id())).isFalse();
+        assertThatThrownBy(() -> notificationService.list(f.developerUserId(), -1)).isInstanceOf(ApiException.class);
+    }
+
+    @Test
+    void summaryFiltersAndOverdueSortAgree() {
+        WorkFixture f = workFixture();
+        BugView late = openWorkBug(f, f.developerMemberId());
+        BugView urgent = openWorkBug(f, f.otherMemberId());
+        BugView closed = openWorkBug(f, f.developerMemberId());
+        LocalDate today = LocalDate.now(ZoneId.of("Europe/Moscow"));
+        jdbc.update("UPDATE bugs SET deadline=?, priority='LOW' WHERE id=?", today.minusDays(1), late.id());
+        jdbc.update("UPDATE bugs SET deadline=?, priority='URGENT' WHERE id=?", today.plusDays(2), urgent.id());
+        jdbc.update("UPDATE bugs SET deadline=?, status='CLOSED' WHERE id=?", today.minusDays(2), closed.id());
+        var summary = insightService.summary(f.developerUserId(), f.projectId(), null);
+        assertThat(summary.total()).isEqualTo(3);
+        assertThat(summary.overdue()).isEqualTo(1);
+        assertThat(summary.statuses().get(BugStatus.OPEN)).isEqualTo(2);
+        assertThat(summary.nearestDeadline()).isEqualTo(today.plusDays(2));
+        var all = insightService.list(f.developerUserId(), f.projectId(), null, null, null, null, null, false, 0);
+        assertThat(all.items().getFirst().id()).isEqualTo(late.id());
+        var filtered = insightService.list(f.developerUserId(), f.projectId(), null, BugStatus.OPEN, null, f.developerMemberId(), null, true, 0);
+        assertThat(filtered.items()).hasSize(1);
+        assertThat(filtered.items().getFirst().id()).isEqualTo(late.id());
+        assertThat(filtered.items().getFirst().overdue()).isTrue();
+        assertThat(insightService.list(f.developerUserId(), f.projectId(), "%", null, null, null, null, false, 0).total()).isZero();
+        assertThat(insightService.list(f.developerUserId(), f.projectId(), urgent.code(), null, null, null, null, false, 0).total()).isEqualTo(1);
+    }
+
+    @Test
+    void remindersAreOncePerDayAndReviewGoesToReviewer() {
+        WorkFixture f = workFixture();
+        BugView late = openWorkBug(f, f.developerMemberId());
+        BugView review = openWorkBug(f, f.developerMemberId());
+        LocalDate today = LocalDate.now(ZoneId.of("Europe/Moscow"));
+        jdbc.update("UPDATE bugs SET deadline=? WHERE id=?", today.minusDays(1), late.id());
+        jdbc.update("UPDATE bugs SET deadline=?, status='IN_REVIEW' WHERE id=?", today.plusDays(1), review.id());
+        reminderWorker.tick(); reminderWorker.tick();
+        assertThat(jdbc.queryForList("SELECT recipient_id FROM notifications WHERE bug_id=? AND event='OVERDUE'", UUID.class, late.id()))
+                .containsExactly(f.developerMemberId());
+        assertThat(jdbc.queryForList("SELECT recipient_id FROM notifications WHERE bug_id=? AND event='DEADLINE_TOMORROW'", UUID.class, review.id()))
+                .containsExactly(f.reviewerMemberId());
+    }
+
+    @Test
+    void mailFailureRetriesWithoutLosingNotification() {
+        WorkFixture f = workFixture();
+        BugView bug = openWorkBug(f, f.developerMemberId());
+        jdbc.update("UPDATE notifications SET email_pending=false");
+        UUID id = jdbc.queryForObject("SELECT id FROM notifications WHERE bug_id=? AND event='CONFIRMED'", UUID.class, bug.id());
+        jdbc.update("UPDATE notifications SET email_pending=true WHERE id=?", id);
+        var sender = org.mockito.Mockito.mock(org.springframework.mail.javamail.JavaMailSender.class);
+        org.mockito.Mockito.doThrow(new org.springframework.mail.MailSendException("offline"))
+                .doNothing().when(sender).send(org.mockito.ArgumentMatchers.any(org.springframework.mail.SimpleMailMessage.class));
+        var worker = new ru.hits.bugtrack.service.NotificationMailWorker(jdbc, sender,
+                new TransactionTemplate(transactionManager), "test@example.org", "http://localhost:8080");
+        worker.tick();
+        assertThat(jdbc.queryForObject("SELECT email_pending FROM notifications WHERE id=?", Boolean.class, id)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT email_attempts FROM notifications WHERE id=?", Integer.class, id)).isEqualTo(1);
+        jdbc.update("UPDATE notifications SET email_next_attempt_at=now() WHERE id=?", id);
+        worker.tick();
+        assertThat(jdbc.queryForObject("SELECT email_pending FROM notifications WHERE id=?", Boolean.class, id)).isFalse();
+        assertThat(jdbc.queryForObject("SELECT email_sent_at IS NOT NULL FROM notifications WHERE id=?", Boolean.class, id)).isTrue();
+        org.mockito.Mockito.verify(sender, org.mockito.Mockito.times(2)).send(org.mockito.ArgumentMatchers.any(org.springframework.mail.SimpleMailMessage.class));
+    }
+
+    @Test
+    void reviewerReturnsAndAcceptsOnlyTheCurrentAttempt() {
+        WorkFixture f = workFixture();
+        BugView work = workingBug(f);
+        BugView review = bugService.submit(f.developerUserId(), work.id(), fixData(work, f.releaseId()));
+        FixView first = bugService.fixes(f.managerUserId(), work.id()).getFirst();
+        assertThatThrownBy(() -> bugService.review(f.developerUserId(), work.id(),
+                new ReviewFixRequest(review.revision(), first.id(), true, null))).isInstanceOf(ApiException.class);
+        BugView returned = bugService.review(f.managerUserId(), work.id(),
+                new ReviewFixRequest(review.revision(), first.id(), false, "Ошибка остаётся"));
+        assertThat(returned.status()).isEqualTo(BugStatus.RETURNED);
+        var resumed = bugService.resume(f.developerUserId(), work.id(), new BugRevisionRequest(returned.revision()));
+        var current = bugService.submit(f.developerUserId(), work.id(), fixData(resumed, f.releaseId()));
+        FixView second = bugService.fixes(f.managerUserId(), work.id()).getFirst();
+        assertThatThrownBy(() -> bugService.review(f.managerUserId(), work.id(),
+                new ReviewFixRequest(current.revision(), first.id(), true, null))).isInstanceOf(ApiException.class);
+        var closed = bugService.review(f.managerUserId(), work.id(),
+                new ReviewFixRequest(current.revision(), second.id(), true, null));
+        assertThat(closed.status()).isEqualTo(BugStatus.CLOSED);
+        assertThat(closed.resolution()).isEqualTo(Resolution.FIXED);
+        assertThat(insightService.summary(f.managerUserId(), f.projectId(), f.releaseId()).total()).isEqualTo(1);
+        assertThat(insightService.list(f.managerUserId(), f.projectId(), null, BugStatus.CLOSED,
+                null, null, f.releaseId(), false, 0).items()).hasSize(1);
+        assertThat(jdbc.queryForList("select recipient_id from notifications where bug_id=? and event='FIX_ACCEPTED'",
+                UUID.class, work.id())).containsExactlyInAnyOrder(f.reviewerMemberId(), f.developerMemberId());
+    }
 }

@@ -1,6 +1,17 @@
 server:
   port: ${PORT:8080}
 spring:
+  mail:
+    host: ${SMTP_HOST:localhost}
+    port: ${SMTP_PORT:1025}
+    username: ${SMTP_USERNAME:}
+    password: ${SMTP_PASSWORD:}
+    properties:
+      mail.smtp.auth: ${SMTP_AUTH:false}
+      mail.smtp.starttls.enable: ${SMTP_STARTTLS:false}
+      mail.smtp.connectiontimeout: 5000
+      mail.smtp.timeout: 5000
+      mail.smtp.writetimeout: 5000
   application:
     name: bugtrack
   servlet:
@@ -22,6 +33,13 @@ spring:
     problemdetails:
       enabled: false
 bugtrack:
+  public-url: ${BUGTRACK_PUBLIC_URL:http://localhost:8080}
+  mail:
+    enabled: ${BUGTRACK_MAIL_ENABLED:false}
+    from: ${BUGTRACK_MAIL_FROM:bugtrack@example.org}
+    poll-ms: 10000
+  reminders:
+    poll-ms: 60000
   cookie-secure: ${COOKIE_SECURE:false}
   demo:
     enabled: ${DEMO_ENABLED:false}

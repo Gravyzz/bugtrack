@@ -47,7 +47,7 @@ public final class ApiDtos {
     public record UserView(UUID id, String name, String email, String csrfToken) {}
     public record MemberView(UUID id, String name, Set<Role> roles) {}
     public record ProjectView(UUID id, String key, String name, String description,
-                              Set<Role> myRoles, boolean canCreateBug, List<MemberView> members, UUID myMemberId) {}
+                              Set<Role> myRoles, boolean canCreateBug, List<MemberView> members, UUID myMemberId, long activeBugs) {}
     public record BugView(UUID id, UUID projectId, String code, String title, String description,
                           String steps, String expected, String actual, String environment,
                           Severity severity, Priority priority, BugStatus status,
@@ -68,9 +68,14 @@ public final class ApiDtos {
             List<@NotBlank @Size(max = 2048) String> links
     ) {}
 
+    public record ReviewFixRequest(@NotNull @PositiveOrZero Long expectedRevision,
+                                   @NotNull UUID attemptId, @NotNull Boolean accepted,
+                                   @Size(max = 2000) String reason) {}
+
     public record FixView(UUID id, int ordinal, UUID releaseId, String releaseVersion,
                           String author, String description, List<String> links,
-                          Instant submittedAt, Boolean accepted) {}
+                          Instant submittedAt, Boolean accepted, String reviewer,
+                          Instant reviewedAt, String reviewComment) {}
 
     public record BugPage(List<BugView> items, long total, int page, int totalPages) {}
     public record HistoryView(UUID id, String actor, Instant at, String action,
@@ -82,7 +87,9 @@ public final class ApiDtos {
     public record AttachmentView(UUID id, String filename, String mediaType, int sizeBytes, Instant createdAt) {}
 
     public record ReleaseBugView(UUID id, String code, String title, long revision) {}
-    public record ReleasePreview(ReleaseView release, List<ReleaseBugView> remaining) {}
+    public record UpdateReleaseRequest(@NotNull LocalDate plannedDate) {}
+    public record ReleasedBugView(UUID id, String code, String title, List<String> links) {}
+    public record ReleasePreview(ReleaseView release, List<ReleaseBugView> remaining, List<ReleasedBugView> fixed) {}
     public record PublishReleaseRequest(UUID nextReleaseId,
                                         @NotNull Map<@NotNull UUID, @NotNull @PositiveOrZero Long> expectedRevisions) {}
     public record RepeatBugRequest(@NotNull @PositiveOrZero Long expectedRevision,

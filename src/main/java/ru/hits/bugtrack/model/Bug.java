@@ -3,7 +3,6 @@ package ru.hits.bugtrack.model;
 import jakarta.persistence.*;
 import java.time.Instant;
 import java.time.LocalDate;
-import java.util.Set;
 import java.util.UUID;
 
 @Entity
@@ -23,17 +22,8 @@ public class Bug {
     @JoinColumn(name = "author_id")
     private Member author;
 
-    @ManyToOne(fetch = FetchType.LAZY)
-    @JoinColumn(name = "reviewer_id")
-    private Member reviewer;
-
-    @ManyToOne(fetch = FetchType.LAZY)
-    @JoinColumn(name = "target_release_id")
-    private Release targetRelease;
-
-    @ManyToOne(fetch = FetchType.LAZY)
-    @JoinColumn(name = "assignee_id")
-    private Member assignee;
+    @Embedded
+    private Plan plan;
 
 
     @ManyToOne(fetch = FetchType.LAZY)
@@ -42,15 +32,6 @@ public class Bug {
 
     @Column(name = "reopen_count", nullable = false)
     private int reopenCount;
-
-    @Column(name = "deadline")
-    private LocalDate deadline;
-
-    @Column(length = 2000)
-    private String basis;
-
-    @Column(name =  "blocks_release", nullable = false)
-    private boolean blockRelease;
 
     @Column(nullable = false, length = 200)
     private String title;
@@ -73,10 +54,6 @@ public class Bug {
     @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 20)
     private Severity severity;
-
-    @Enumerated(EnumType.STRING)
-    @Column(nullable = false, length = 20)
-    private Priority priority;
 
     @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 20)
@@ -103,7 +80,7 @@ public class Bug {
         this.project = project;
         this.number = number;
         this.author = author;
-        this.reviewer = reviewer;
+        this.plan = new Plan(priority, reviewer);
         this.title = title;
         this.description = description;
         this.steps = steps;
@@ -111,7 +88,6 @@ public class Bug {
         this.actual = actual;
         this.environment = environment;
         this.severity = severity;
-        this.priority = priority;
         this.status = status;
         this.revision = revision;
         this.createdAt = createdAt;
@@ -121,7 +97,7 @@ public class Bug {
     public Project getProject() { return project; }
     public int getNumber() { return number; }
     public Member getAuthor() { return author; }
-    public Member getReviewer() { return reviewer; }
+    public Member getReviewer() { return plan.reviewer; }
     public String getTitle() { return title; }
     public String getDescription() { return description; }
     public String getSteps() { return steps; }
@@ -129,15 +105,15 @@ public class Bug {
     public String getActual() { return actual; }
     public String getEnvironment() { return environment; }
     public Severity getSeverity() { return severity; }
-    public Priority getPriority() { return priority; }
+    public Priority getPriority() { return plan.priority; }
     public BugStatus getStatus() { return status; }
     public long getRevision() { return revision; }
     public Instant getCreatedAt() { return createdAt; }
-    public Release getTargetRelease() { return targetRelease; }
-    public Member getAssignee() { return assignee; }
-    public LocalDate getDeadline() { return deadline; }
-    public boolean isBlocksRelease() { return blockRelease; }
-    public String getBasis() { return basis; }
+    public Release getTargetRelease() { return plan.targetRelease; }
+    public Member getAssignee() { return plan.assignee; }
+    public LocalDate getDeadline() { return plan.deadline; }
+    public boolean isBlocksRelease() { return plan.blockRelease; }
+    public String getBasis() { return plan.basis; }
 
 
     public void confirmPlan(Release targetRelease, LocalDate deadline, String basis, Priority priority, Member reviewer,
@@ -148,16 +124,16 @@ public class Bug {
     }
 
     public void take(Member assignee) {
-        this.assignee = assignee;
+        plan.assignee = assignee;
         this.status = BugStatus.IN_PROGRESS;
     }
     public void refuse() {
-        this.assignee = null;
+        plan.assignee = null;
         this.status = BugStatus.OPEN;
     }
 
     public void replaceReviewer(Member reviewer) {
-        this.reviewer = reviewer;
+        plan.reviewer = reviewer;
     }
 
     public void submit() {
@@ -171,13 +147,13 @@ public class Bug {
 
     public void updatePlan(Release targetRelease, LocalDate deadline, String basis, Priority priority, Member reviewer,
                             Member assignee, boolean blockRelease) {
-        this.targetRelease = targetRelease;
-        this.deadline = deadline;
-        this.basis = basis;
-        this.priority = priority;
-        this.reviewer = reviewer;
-        this.assignee = assignee;
-        this.blockRelease = blockRelease;
+        plan.targetRelease = targetRelease;
+        plan.deadline = deadline;
+        plan.basis = basis;
+        plan.priority = priority;
+        plan.reviewer = reviewer;
+        plan.assignee = assignee;
+        plan.blockRelease = blockRelease;
     }
 
     public void editDescription(String description) {
@@ -189,10 +165,21 @@ public class Bug {
     public int getReopenCount() { return reopenCount; }
 
     public void moveToRelease(Release release) {
-        this.targetRelease = release;
-        if (deadline != null && deadline.isAfter(release.getPlannedDate())) {
-            this.deadline = release.getPlannedDate();
+        plan.targetRelease = release;
+        if (plan.deadline != null && plan.deadline.isAfter(release.getPlannedDate())) {
+            plan.deadline = release.getPlannedDate();
         }
+    }
+
+    public void acceptFix(Release release) {
+        status = BugStatus.CLOSED;
+        resolution = Resolution.FIXED;
+        fixedRelease = release;
+    }
+
+    public void returnFix() {
+        status = BugStatus.RETURNED;
+        reopenCount++;
     }
 
     public void reopen() {

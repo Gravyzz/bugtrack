@@ -30,6 +30,12 @@ public class ProjectController {
         return projects.get(sessions.requireUser(request), projectId);
     }
 
+    @PatchMapping("/{projectId}/releases/{releaseId}")
+    public ReleaseView updateRelease(@PathVariable UUID projectId, @PathVariable UUID releaseId,
+                                     @Valid @RequestBody UpdateReleaseRequest data, HttpServletRequest request) {
+        return projects.updateRelease(sessions.requireUser(request), projectId, releaseId, data.plannedDate());
+    }
+
     @GetMapping("/{projectId}/releases/{releaseId}/preview")
     public ReleasePreview previewRelease(@PathVariable UUID projectId, @PathVariable UUID releaseId,
                                          HttpServletRequest request) {

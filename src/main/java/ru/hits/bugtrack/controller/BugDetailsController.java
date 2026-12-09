@@ -27,8 +27,21 @@ public class BugDetailsController {
     @PostMapping(value = "/projects/{projectId}/bugs/with-attachments", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @ResponseStatus(HttpStatus.CREATED)
     public BugView createWithAttachments(@PathVariable UUID projectId, @Valid @RequestPart CreateBugRequest data,
-                                         @RequestPart("files") List<MultipartFile> files, HttpServletRequest request) {
+                                         @RequestPart(value = "files", required = false) List<MultipartFile> files, HttpServletRequest request) {
         return details.createWithAttachments(sessions.requireUser(request), projectId, data, files);
+    }
+
+    @PostMapping(value = "/bugs/{bugId}/review", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public BugView review(@PathVariable UUID bugId, @Valid @RequestBody ReviewFixRequest data,
+                          HttpServletRequest request) {
+        return details.reviewWithAttachments(sessions.requireUser(request), bugId, data, List.of());
+    }
+
+    @PostMapping(value = "/bugs/{bugId}/review", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public BugView reviewWithAttachments(@PathVariable UUID bugId, @Valid @RequestPart ReviewFixRequest data,
+                                         @RequestPart(value = "files", required = false) List<MultipartFile> files,
+                                         HttpServletRequest request) {
+        return details.reviewWithAttachments(sessions.requireUser(request), bugId, data, files);
     }
 
     @PatchMapping("/bugs/{bugId}/description")

@@ -26,12 +26,13 @@ public class TeamService {
     private final ProjectService access;
     private final EntityManager em;
     private final JdbcTemplate jdbc;
+    private final NotificationService notifications;
     private final SecureRandom random = new SecureRandom();
 
     public TeamService(ProjectRepository projects, MemberRepository members,
                        UserRepository users, BugRepository bugs, FixRepository fixes,
                        InvitationRepository invitations, HistoryEntryRepository history,
-                       ProjectService access, EntityManager em, JdbcTemplate jdbc) {
+                       ProjectService access, EntityManager em, JdbcTemplate jdbc, NotificationService notifications) {
         this.projects = projects;
         this.members = members;
         this.users = users;
@@ -42,6 +43,7 @@ public class TeamService {
         this.access = access;
         this.em = em;
         this.jdbc = jdbc;
+        this.notifications = notifications;
     }
 
     private Member manager(UUID actorId, UUID projectId) {
@@ -180,6 +182,11 @@ public class TeamService {
         boolean losesReviewer = removing ||
                 member.canReview() && !roles.contains(Role.MANAGER) && !roles.contains(Role.TESTER);
         List<Bug> affected = affected(projectId, memberId);
+        if (!removing && affected.stream().anyMatch(bug ->
+                (losesDeveloper && same(bug.getAssignee(), member))
+                        || (losesReviewer && same(bug.getReviewer(), member)))) {
+            throw ApiException.conflict("Сначала передайте назначения другому участнику");
+        }
         Map<UUID, Member> selected = new HashMap<>();
 
         // Сначала проверяем ВСЕ замены; только затем меняем данные.
@@ -302,10 +309,6 @@ public class TeamService {
     }
 
     private void notifyMember(Member member, String event, UUID bugId) {
-        jdbc.update("""
-                INSERT INTO notifications(id, recipient_id, project_id, bug_id, event, created_at, is_read)
-                VALUES (?, ?, ?, ?, ?, ?, false)
-                """, UUID.randomUUID(), member.getId(), member.getProject().getId(),
-                bugId, event, Timestamp.from(Instant.now()));
+        notifications.insert(member.getProject().getId(), bugId, member.getId(), event);
     }
 }

@@ -35,14 +35,16 @@ public class BugDetailsService {
     private final ProjectService access;
     private final HistoryEntryRepository history;
     private final JdbcTemplate jdbc;
+    private final NotificationService notifications;
 
     public BugDetailsService(BugRepository bugs, BugService workflow, ProjectService access,
-                             HistoryEntryRepository history, JdbcTemplate jdbc) {
+                             HistoryEntryRepository history, JdbcTemplate jdbc, NotificationService notifications) {
         this.bugs = bugs;
         this.workflow = workflow;
         this.access = access;
         this.history = history;
         this.jdbc = jdbc;
+        this.notifications = notifications;
     }
 
     @Transactional
@@ -50,7 +52,7 @@ public class BugDetailsService {
         access.requireMember(userId, projectId);
         BugView bug = workflow.create(userId, projectId, data);
         bugs.flush();
-        addAttachments(userId, bug.id(), files);
+        if (files != null && !files.isEmpty()) addAttachments(userId, bug.id(), files);
         return bug;
     }
 
@@ -73,7 +75,21 @@ public class BugDetailsService {
     @Transactional
     public void addComment(UUID userId, UUID bugId, AddBugCommentRequest data) {
         Member actor = requireAccess(userId, bugId);
-        record(bugs.getReferenceById(bugId), actor, "COMMENT_ADDED", null, null, null, data.text().strip());
+        Bug bug = bugs.getReferenceById(bugId);
+        record(bug, actor, "COMMENT_ADDED", null, null, null, data.text().strip());
+        notifications.emit(bug, "COMMENT_ADDED", null);
+    }
+
+    @Transactional
+    public BugView reviewWithAttachments(UUID userId, UUID bugId, ReviewFixRequest data, List<MultipartFile> files) {
+        if (data.accepted() && files != null && !files.isEmpty()) {
+            throw ApiException.validation("files", "Вложения допустимы только при возврате");
+        }
+        BugView result = workflow.review(userId, bugId, data);
+        if (files != null && !files.isEmpty()) {
+            appendAttachments(bugId, files, new EditContext(bugs.getReferenceById(bugId), requireAccess(userId, bugId)));
+        }
+        return result;
     }
 
     @Transactional(readOnly = true)
@@ -89,7 +105,10 @@ public class BugDetailsService {
 
     @Transactional
     public List<AttachmentView> addAttachments(UUID userId, UUID bugId, List<MultipartFile> files) {
-        var context = editContext(userId, bugId);
+        return appendAttachments(bugId, files, editContext(userId, bugId));
+    }
+
+    private List<AttachmentView> appendAttachments(UUID bugId, List<MultipartFile> files, EditContext context) {
         Integer existing = jdbc.queryForObject("select count(*) from bug_attachments where bug_id = ?", Integer.class, bugId);
         if (files.isEmpty() || files.size() > MAX_FILES - existing) {
             throw ApiException.validation("files", "У бага может быть не больше 10 вложений.");

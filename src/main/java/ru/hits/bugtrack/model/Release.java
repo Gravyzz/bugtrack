@@ -45,6 +45,10 @@ public class Release {
         return plannedDate;
     }
 
+    public void changePlannedDate(LocalDate plannedDate) {
+        this.plannedDate = plannedDate;
+    }
+
     public void publish(Instant at) {
         this.releasedAt = at;
     }
