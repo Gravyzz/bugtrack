@@ -823,3 +823,348 @@ class BugtrackIntegrationTest {
             .andExpect(jsonPath("$[?(@.action == 'COMMENT_ADDED' && @.comment == 'Нашёл пример')]").isNotEmpty());
     }
 }
+    BugView workingBug(WorkFixture f) {
+        BugView open = openWorkBug(f, null);
+        return bugService.take(f.developerUserId(), open.id(), new BugRevisionRequest(open.revision()));
+    }
+
+    SubmitFixRequest fixData(BugView bug, UUID releaseId) {
+        return new SubmitFixRequest(bug.revision(), releaseId, "Исправлена проверка данных",
+                List.of("https://github.com/Gravyzz/bugtrack/commit/abc123"));
+    }
+
+    long fixCount(UUID bugId) {
+        return jdbc.queryForObject("select count(*) from fixes where bug_id = ?", Long.class, bugId);
+    }
+
+    @Test void submitsFixThroughHttpAndSavesHistoryAndNotification() throws Exception {
+        WorkFixture f = workFixture();
+        BugView before = workingBug(f);
+        Login developer = login("ivan@example.org");
+        mvc.perform(post("/api/bugs/" + before.id() + "/submit")
+                .cookie(developer.cookie()).header("X-CSRF-Token", developer.csrf())
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(fixData(before, f.releaseId()))))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("IN_REVIEW"))
+                .andExpect(jsonPath("$.revision").value(before.revision() + 1));
+        BugView after = bugService.get(f.developerUserId(), before.id());
+        assertThat(after.targetReleaseId()).isEqualTo(before.targetReleaseId());
+        assertThat(after.deadline()).isEqualTo(before.deadline());
+        assertThat(after.assigneeId()).isEqualTo(before.assigneeId());
+        assertThat(activeWorkCount(f.developerMemberId())).isZero();
+        assertThat(bugService.fixes(f.managerUserId(), before.id())).singleElement().satisfies(fix -> {
+            assertThat(fix.ordinal()).isEqualTo(1);
+            assertThat(fix.releaseId()).isEqualTo(f.releaseId());
+            assertThat(fix.accepted()).isNull();
+            assertThat(fix.links()).hasSize(1);
+        });
+        mvc.perform(get("/api/bugs/" + before.id() + "/fixes").cookie(developer.cookie()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$[0].ordinal").value(1));
+        assertThat(jdbc.queryForObject("select count(*) from history_entries where bug_id=? and action='FIX_SUBMITTED'", Long.class, before.id())).isEqualTo(1);
+        assertThat(jdbc.queryForObject("select count(*) from notifications where bug_id=? and recipient_id=? and event='FIX_SUBMITTED'", Long.class, before.id(), f.reviewerMemberId())).isEqualTo(1);
+    }
+
+    @Test void submitRejectsBadFieldsWithoutPartialWrites() {
+        WorkFixture f = workFixture();
+        BugView bug = workingBug(f);
+        List<SubmitFixRequest> invalid = List.of(
+                new SubmitFixRequest(bug.revision(), f.releaseId(), " ", List.of("https://example.org/commit/1")),
+                new SubmitFixRequest(bug.revision(), f.releaseId(), "x".repeat(5001), List.of("https://example.org/commit/1")),
+                new SubmitFixRequest(bug.revision(), f.releaseId(), "Fix", List.of()),
+                new SubmitFixRequest(bug.revision(), f.releaseId(), "Fix", List.of("http://example.org/commit/1")),
+                new SubmitFixRequest(bug.revision(), f.releaseId(), "Fix", Collections.nCopies(21, "https://example.org/commit/1")),
+                new SubmitFixRequest(bug.revision(), null, "Fix", List.of("https://example.org/commit/1")));
+        for (SubmitFixRequest request : invalid) {
+            assertThatThrownBy(() -> bugService.submit(f.developerUserId(), bug.id(), request))
+                    .isInstanceOfSatisfying(ApiException.class, ex -> assertThat(ex.getStatus().value()).isEqualTo(400));
+        }
+        assertThat(fixCount(bug.id())).isZero();
+        assertThat(bugService.get(f.developerUserId(), bug.id()).revision()).isEqualTo(bug.revision());
+        assertThat(jdbc.queryForObject("select count(*) from notifications where bug_id=?", Long.class, bug.id())).isZero();
+    }
+
+    @Test void submitRejectsWrongActorAndReturnedStatus() {
+        WorkFixture f = workFixture();
+        BugView bug = workingBug(f);
+        for (UUID actor : List.of(f.managerUserId(), f.otherUserId())) {
+            assertThatThrownBy(() -> bugService.submit(actor, bug.id(), fixData(bug, f.releaseId())))
+                    .isInstanceOfSatisfying(ApiException.class, ex -> assertThat(ex.getStatus().value()).isEqualTo(403));
+        }
+        jdbc.update("update bugs set status='RETURNED', revision=revision+1 where id=?", bug.id());
+        BugView returned = bugService.get(f.developerUserId(), bug.id());
+        assertThatThrownBy(() -> bugService.submit(f.developerUserId(), bug.id(), fixData(returned, f.releaseId())))
+                .isInstanceOfSatisfying(ApiException.class, ex -> assertThat(ex.getStatus().value()).isEqualTo(409));
+        assertThat(fixCount(bug.id())).isZero();
+    }
+
+    @Test void submitRejectsForeignAndPublishedReleases() {
+        WorkFixture f = workFixture();
+        WorkFixture other = workFixture();
+        BugView bug = workingBug(f);
+        assertThatThrownBy(() -> bugService.submit(f.developerUserId(), bug.id(), fixData(bug, other.releaseId())))
+                .isInstanceOfSatisfying(ApiException.class, ex -> assertThat(ex.getStatus().value()).isEqualTo(400));
+        jdbc.update("update releases set released_at=current_timestamp where id=?", f.releaseId());
+        assertThatThrownBy(() -> bugService.submit(f.developerUserId(), bug.id(), fixData(bug, f.releaseId())))
+                .isInstanceOfSatisfying(ApiException.class, ex -> assertThat(ex.getStatus().value()).isEqualTo(400));
+        assertThat(fixCount(bug.id())).isZero();
+    }
+
+    @Test void submitRejectsInactiveAndDependentReviewer() {
+        WorkFixture f = workFixture();
+        BugView bug = workingBug(f);
+        jdbc.update("update members set active=false where id=?", f.reviewerMemberId());
+        assertThatThrownBy(() -> bugService.submit(f.developerUserId(), bug.id(), fixData(bug, f.releaseId())))
+                .isInstanceOf(ApiException.class);
+        jdbc.update("insert into member_roles(member_id,role) values (?, 'TESTER')", f.developerMemberId());
+        jdbc.update("update bugs set reviewer_id=? where id=?", f.developerMemberId(), bug.id());
+        assertThatThrownBy(() -> bugService.submit(f.developerUserId(), bug.id(), fixData(bug, f.releaseId())))
+                .isInstanceOf(ApiException.class);
+        assertThat(fixCount(bug.id())).isZero();
+    }
+
+    @Test void simultaneousSubmissionsCreateOneAttempt() throws Exception {
+        WorkFixture f = workFixture();
+        BugView bug = workingBug(f);
+        Runnable submit = () -> bugService.submit(f.developerUserId(), bug.id(), fixData(bug, f.releaseId()));
+        assertThat(race(submit, submit)).containsExactlyInAnyOrder(true, false);
+        assertThat(fixCount(bug.id())).isEqualTo(1);
+        assertThat(jdbc.queryForObject("select count(*) from notifications where bug_id=?", Long.class, bug.id())).isEqualTo(1);
+    }
+
+    @Test void newAttemptPreservesPreviousPayload() {
+        WorkFixture f = workFixture();
+        BugView first = workingBug(f);
+        bugService.submit(f.developerUserId(), first.id(), fixData(first, f.releaseId()));
+        // Test fixture only: the real review command belongs to the next task.
+        jdbc.update("update fixes set accepted=false where bug_id=?", first.id());
+        jdbc.update("update bugs set status='RETURNED', revision=revision+1 where id=?", first.id());
+        BugView returned = bugService.get(f.developerUserId(), first.id());
+        BugView resumed = bugService.resume(f.developerUserId(), first.id(), new BugRevisionRequest(returned.revision()));
+        bugService.submit(f.developerUserId(), first.id(), new SubmitFixRequest(resumed.revision(), f.releaseId(), "Вторая попытка",
+                List.of("https://example.org/commit/second")));
+        var fixes = bugService.fixes(f.developerUserId(), first.id());
+        assertThat(fixes).hasSize(2);
+        assertThat(fixes.get(0).ordinal()).isEqualTo(2);
+        assertThat(fixes.get(1).description()).isEqualTo("Исправлена проверка данных");
+        assertThat(fixes.get(1).links()).containsExactly("https://github.com/Gravyzz/bugtrack/commit/abc123");
+    }
+
+    @Test void fixReleaseIsIndependentOfTargetAndCanBeReadAfterPublication() {
+        WorkFixture f = workFixture();
+        BugView bug = workingBug(f);
+        UUID fixRelease = UUID.randomUUID();
+        jdbc.update("insert into releases(id,project_id,version,planned_date) values (?,?,?,?)",
+                fixRelease, f.projectId(), "FIX-2", LocalDate.now().plusDays(40));
+        bugService.submit(f.developerUserId(), bug.id(), fixData(bug, fixRelease));
+        jdbc.update("update releases set released_at=current_timestamp where id=?", fixRelease);
+        assertThat(bugService.get(f.developerUserId(), bug.id()).targetReleaseId()).isEqualTo(f.releaseId());
+        assertThat(bugService.fixes(f.managerUserId(), bug.id()).getFirst().releaseId()).isEqualTo(fixRelease);
+        jdbc.update("update members set active=false where id=?", f.developerMemberId());
+        assertThatThrownBy(() -> bugService.fixes(f.developerUserId(), bug.id())).isInstanceOf(ApiException.class);
+    }
+
+    @Test void submitRejectsStaleRevision() {
+        WorkFixture f = workFixture();
+        BugView bug = workingBug(f);
+        SubmitFixRequest stale = new SubmitFixRequest(bug.revision() - 1, f.releaseId(),
+                "Fix", List.of("https://example.org/commit/1"));
+        assertThatThrownBy(() -> bugService.submit(f.developerUserId(), bug.id(), stale))
+                .isInstanceOfSatisfying(ApiException.class,
+                        ex -> assertThat(ex.getStatus().value()).isEqualTo(409));
+        assertThat(fixCount(bug.id())).isZero();
+        assertThat(bugService.get(f.developerUserId(), bug.id()).status()).isEqualTo(BugStatus.IN_PROGRESS);
+    }
+
+    @Autowired ru.hits.bugtrack.service.TeamService teamService;
+
+    ru.hits.bugtrack.dto.TeamDtos.TeamMemberView teamMember(WorkFixture f, UUID memberId) {
+        return teamService.list(f.managerUserId(), f.projectId()).stream()
+                .filter(m -> m.id().equals(memberId)).findFirst().orElseThrow();
+    }
+
+    ru.hits.bugtrack.dto.TeamDtos.RemoveMemberRequest removal(
+            long revision, Map<UUID, UUID> replacements) {
+        return new ru.hits.bugtrack.dto.TeamDtos.RemoveMemberRequest(
+                revision, "Больше не участвует", replacements);
+    }
+
+    @Test
+    void invitationJoinsNewMemberAndDoesNotEscalateExistingMember() {
+        WorkFixture f = workFixture();
+        User newcomer = users.save(new User(UUID.randomUUID(), "Новый участник",
+                UUID.randomUUID() + "@example.org", "unused"));
+        var invite = teamService.invite(f.managerUserId(), f.projectId(),
+                new ru.hits.bugtrack.dto.TeamDtos.InviteRequest(Set.of(Role.DEVELOPER)));
+        assertThat(teamService.preview(invite.token()).projectId()).isEqualTo(f.projectId());
+        assertThat(teamService.join(newcomer.getId(), invite.token())).isEqualTo(f.projectId());
+        Member joined = members.findByUserIdAndProjectId(newcomer.getId(), f.projectId()).orElseThrow();
+        assertThat(joined.getRoles()).containsExactly(Role.DEVELOPER);
+        var managerInvite = teamService.invite(f.managerUserId(), f.projectId(),
+                new ru.hits.bugtrack.dto.TeamDtos.InviteRequest(Set.of(Role.MANAGER)));
+        teamService.join(newcomer.getId(), managerInvite.token());
+        assertThat(members.findById(joined.getId()).orElseThrow().getRoles())
+                .containsExactly(Role.DEVELOPER);
+    }
+
+    @Test
+    void revokedAndExpiredInvitationsCannotReactivateMember() {
+        WorkFixture f = workFixture();
+        teamService.remove(f.managerUserId(), f.projectId(), f.otherMemberId(), removal(teamMember(f, f.otherMemberId()).revision(), Map.of()));
+        var revoked = teamService.invite(f.managerUserId(), f.projectId(),
+                new ru.hits.bugtrack.dto.TeamDtos.InviteRequest(Set.of(Role.DEVELOPER)));
+        teamService.revoke(f.managerUserId(), f.projectId(), revoked.id());
+        assertThatThrownBy(() -> teamService.join(f.otherUserId(), revoked.token()))
+                .isInstanceOf(ApiException.class);
+        var expired = teamService.invite(f.managerUserId(), f.projectId(),
+                new ru.hits.bugtrack.dto.TeamDtos.InviteRequest(Set.of(Role.TESTER)));
+        jdbc.update("update invitations set created_at = now() - interval '8 days', expires_at = now() - interval '1 day' where id = ?",
+                expired.id());
+        assertThatThrownBy(() -> teamService.join(f.otherUserId(), expired.token()))
+                .isInstanceOf(ApiException.class);
+        assertThat(members.findById(f.otherMemberId()).orElseThrow().isActive()).isFalse();
+    }
+
+    @Test
+    void reactivationReusesMembershipAndInvitationRoles() {
+        WorkFixture f = workFixture();
+        teamService.remove(f.managerUserId(), f.projectId(), f.otherMemberId(), removal(teamMember(f, f.otherMemberId()).revision(), Map.of()));
+        var invite = teamService.invite(f.managerUserId(), f.projectId(),
+                new ru.hits.bugtrack.dto.TeamDtos.InviteRequest(Set.of(Role.TESTER)));
+        teamService.join(f.otherUserId(), invite.token());
+        Member restored = members.findByUserIdAndProjectId(f.otherUserId(), f.projectId()).orElseThrow();
+        assertThat(restored.getId()).isEqualTo(f.otherMemberId());
+        assertThat(restored.isActive()).isTrue();
+        assertThat(restored.getRoles()).containsExactly(Role.TESTER);
+    }
+
+    @Test
+    void lastManagerCannotBeRemovedOrDemoted() {
+        WorkFixture f = workFixture();
+        assertThatThrownBy(() -> teamService.remove(f.managerUserId(), f.projectId(),
+                f.reviewerMemberId(), removal(teamMember(f, f.reviewerMemberId()).revision(), Map.of()))).isInstanceOf(ApiException.class);
+        assertThatThrownBy(() -> teamService.changeRoles(f.managerUserId(), f.projectId(),
+                f.reviewerMemberId(), new ru.hits.bugtrack.dto.TeamDtos.ChangeMemberRequest(
+                        teamMember(f, f.reviewerMemberId()).revision(), Set.of(Role.TESTER), Map.of()))).isInstanceOf(ApiException.class);
+        assertThat(teamMember(f, f.reviewerMemberId()).roles()).contains(Role.MANAGER);
+    }
+
+    @Test
+    void removingAssigneeInterruptsReviewButPreservesAttemptAndPlan() {
+        WorkFixture f = workFixture();
+        BugView open = openWorkBug(f, f.developerMemberId());
+        BugView working = bugService.take(f.developerUserId(), open.id(), new BugRevisionRequest(open.revision()));
+        BugView review = bugService.submit(f.developerUserId(), working.id(), fixData(working, f.releaseId()));
+        var attemptsBefore = bugService.fixes(f.managerUserId(), review.id());
+        teamService.remove(f.managerUserId(), f.projectId(), f.developerMemberId(), removal(teamMember(f, f.developerMemberId()).revision(), Map.of()));
+        BugView result = bugService.get(f.managerUserId(), review.id());
+        assertThat(result.status()).isEqualTo(BugStatus.OPEN);
+        assertThat(result.assigneeId()).isNull();
+        assertThat(result.targetReleaseId()).isEqualTo(review.targetReleaseId());
+        assertThat(result.deadline()).isEqualTo(review.deadline());
+        assertThat(result.revision()).isGreaterThan(review.revision());
+        assertThat(bugService.fixes(f.managerUserId(), review.id())).isEqualTo(attemptsBefore);
+        assertThat(bugService.history(f.managerUserId(), review.id()))
+                .anySatisfy(h -> assertThat(h.comment()).contains("прервана"));
+        assertThatThrownBy(() -> bugService.get(f.developerUserId(), review.id())).isInstanceOf(ApiException.class);
+    }
+
+    @Test
+    void reviewerTransferRejectsOwnAssigneeAndRollsBackThenAcceptsIndependentReplacement() {
+        WorkFixture f = workFixture();
+        teamService.changeRoles(f.managerUserId(), f.projectId(), f.otherMemberId(),
+                new ru.hits.bugtrack.dto.TeamDtos.ChangeMemberRequest(teamMember(f, f.otherMemberId()).revision(), Set.of(Role.MANAGER), Map.of()));
+        BugView bug = openWorkBug(f, f.developerMemberId());
+        teamService.changeRoles(f.managerUserId(), f.projectId(), f.developerMemberId(),
+                new ru.hits.bugtrack.dto.TeamDtos.ChangeMemberRequest(teamMember(f, f.developerMemberId()).revision(),
+                        Set.of(Role.DEVELOPER, Role.TESTER), Map.of()));
+        long beforeHistory = history.count();
+        assertThatThrownBy(() -> teamService.remove(f.otherUserId(), f.projectId(),
+                f.reviewerMemberId(), removal(teamMember(f, f.reviewerMemberId()).revision(), Map.of(bug.id(), f.developerMemberId()))))
+                .isInstanceOf(ApiException.class);
+        assertThat(history.count()).isEqualTo(beforeHistory);
+        assertThat(members.findById(f.reviewerMemberId()).orElseThrow().isActive()).isTrue();
+        teamService.remove(f.otherUserId(), f.projectId(), f.reviewerMemberId(),
+                removal(teamMember(f, f.reviewerMemberId()).revision(), Map.of(bug.id(), f.otherMemberId())));
+        BugView after = bugService.get(f.otherUserId(), bug.id());
+        assertThat(after.reviewerId()).isEqualTo(f.otherMemberId());
+        assertThat(after.author()).isEqualTo(bug.author());
+        assertThat(after.assigneeId()).isEqualTo(f.developerMemberId());
+    }
+
+    @Test
+    void removingDeveloperRoleFreesBugAndStaleMembershipVersionFails() {
+        WorkFixture f = workFixture();
+        BugView bug = openWorkBug(f, f.developerMemberId());
+        bugService.take(f.developerUserId(), bug.id(), new BugRevisionRequest(bug.revision()));
+        long originalRevision = teamMember(f, f.developerMemberId()).revision();
+        var changed = teamService.changeRoles(f.managerUserId(), f.projectId(), f.developerMemberId(),
+                new ru.hits.bugtrack.dto.TeamDtos.ChangeMemberRequest(originalRevision, Set.of(Role.TESTER), Map.of()));
+        assertThat(changed.revision()).isGreaterThan(0);
+        assertThat(bugService.get(f.managerUserId(), bug.id()).assigneeId()).isNull();
+        assertThatThrownBy(() -> teamService.changeRoles(f.managerUserId(), f.projectId(), f.developerMemberId(),
+                new ru.hits.bugtrack.dto.TeamDtos.ChangeMemberRequest(originalRevision, Set.of(Role.DEVELOPER), Map.of())))
+                .isInstanceOf(ApiException.class);
+    }
+
+    @Test
+    void developerCannotManageInvitesOrRoles() {
+        WorkFixture f = workFixture();
+        assertThatThrownBy(() -> teamService.invite(f.developerUserId(), f.projectId(),
+                new ru.hits.bugtrack.dto.TeamDtos.InviteRequest(Set.of(Role.MANAGER))))
+                .isInstanceOf(ApiException.class);
+        assertThatThrownBy(() -> teamService.remove(f.developerUserId(), f.projectId(),
+                f.otherMemberId(), removal(teamMember(f, f.otherMemberId()).revision(), Map.of()))).isInstanceOf(ApiException.class);
+    }
+
+    @Test
+    void concurrentDemotionsCannotRemoveBothManagers() throws Exception {
+        WorkFixture f = workFixture();
+        var second = teamService.changeRoles(f.managerUserId(), f.projectId(), f.otherMemberId(),
+                new ru.hits.bugtrack.dto.TeamDtos.ChangeMemberRequest(teamMember(f, f.otherMemberId()).revision(), Set.of(Role.MANAGER), Map.of()));
+        long firstRevision = teamMember(f, f.reviewerMemberId()).revision();
+        assertThat(race(
+                () -> teamService.changeRoles(f.managerUserId(), f.projectId(), f.reviewerMemberId(),
+                        new ru.hits.bugtrack.dto.TeamDtos.ChangeMemberRequest(firstRevision, Set.of(Role.TESTER), Map.of())),
+                () -> teamService.changeRoles(f.otherUserId(), f.projectId(), f.otherMemberId(),
+                        new ru.hits.bugtrack.dto.TeamDtos.ChangeMemberRequest(second.revision(), Set.of(Role.TESTER), Map.of()))
+        )).containsExactlyInAnyOrder(true, false);
+    }
+
+    @Test
+    void takingBugConcurrentlyWithExclusionCannotLeaveExcludedAssignee() throws Exception {
+        WorkFixture f = workFixture();
+        BugView bug = openWorkBug(f, f.developerMemberId());
+        long memberRevision = teamMember(f, f.developerMemberId()).revision();
+        race(() -> {
+                try {
+                    bugService.take(f.developerUserId(), bug.id(), new BugRevisionRequest(bug.revision()));
+                } catch (ApiException ex) {
+                    if (ex.getStatus().value() != 404) throw ex;
+                }
+             },
+             () -> teamService.remove(f.managerUserId(), f.projectId(), f.developerMemberId(), removal(memberRevision, Map.of())));
+        assertThat(members.findById(f.developerMemberId()).orElseThrow().isActive()).isFalse();
+        BugView after = bugService.get(f.managerUserId(), bug.id());
+        assertThat(after.status()).isEqualTo(BugStatus.OPEN);
+        assertThat(after.assigneeId()).isNull();
+    }
+
+    @Test
+    void invitationHttpRequiresSessionCsrfAndManager() throws Exception {
+        WorkFixture f = workFixture();
+        String url = "/api/projects/" + f.projectId() + "/invitations";
+        Login manager = login("zakhar@example.org");
+        Login dev = login("ivan@example.org");
+        mvc.perform(post(url).contentType(MediaType.APPLICATION_JSON)
+                .content("{\"roles\":[\"DEVELOPER\"]}")).andExpect(status().isUnauthorized());
+        mvc.perform(post(url).cookie(manager.cookie()).contentType(MediaType.APPLICATION_JSON)
+                .content("{\"roles\":[\"DEVELOPER\"]}")).andExpect(status().isForbidden());
+        mvc.perform(post(url).cookie(dev.cookie()).header("X-CSRF-Token", dev.csrf())
+                .contentType(MediaType.APPLICATION_JSON).content("{\"roles\":[\"DEVELOPER\"]}"))
+                .andExpect(status().isForbidden());
+        mvc.perform(post(url).cookie(manager.cookie()).header("X-CSRF-Token", manager.csrf())
+                .contentType(MediaType.APPLICATION_JSON).content("{\"roles\":[\"DEVELOPER\"]}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.token").isString());
+    }
+
+}

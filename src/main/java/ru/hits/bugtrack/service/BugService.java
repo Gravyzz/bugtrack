@@ -17,6 +17,8 @@ import jakarta.persistence.PersistenceContext;
 
 @Service
 public class BugService {
+    private final FixRepository fixes;
+    private final org.springframework.jdbc.core.JdbcTemplate jdbc;
     private final BugRepository bugs;
     private final ProjectRepository projects;
     private final HistoryEntryRepository history;
@@ -26,7 +28,10 @@ public class BugService {
 
     public BugService(BugRepository bugs, ProjectRepository projects,
                       HistoryEntryRepository history, ProjectService access, ReleaseRepository releases,
-                      MemberRepository members) {
+                      MemberRepository members, FixRepository fixes,
+                      org.springframework.jdbc.core.JdbcTemplate jdbc) {
+        this.fixes = fixes;
+        this.jdbc = jdbc;
         this.bugs = bugs;
         this.projects = projects;
         this.history = history;
@@ -73,12 +78,13 @@ public class BugService {
 
     private BugView savePlan(UUID actorId, UUID bugId, ConfirmBugRequest data, BugStatus from, String reason) {
         UUID projectId = bugs.findProjectId(bugId).orElseThrow(ApiException::notFound);
+        projects.lockById(projectId).orElseThrow(ApiException::notFound);
+
         Member actor = access.requireMember(actorId, projectId);
         if (!actor.getRoles().contains(Role.MANAGER)) {
             throw ApiException.forbidden();
         }
 
-        projects.lockById(projectId).orElseThrow(ApiException::notFound);
         Bug bug = bugs.findById(bugId).orElseThrow(ApiException::notFound);
         requireRevision(bug, data.expectedRevision());
 
@@ -225,11 +231,11 @@ public class BugService {
     @Transactional
     public BugView reject(UUID actorId, UUID bugId, RejectBugRequest data) {
         UUID projectId = bugs.findProjectId(bugId).orElseThrow(ApiException::notFound);
+        Project project = projects.lockById(projectId).orElseThrow(ApiException::notFound);
         Member actor = access.requireMember(actorId, projectId);
         if (!actor.getRoles().contains(Role.MANAGER)) {
             throw ApiException.forbidden();
         }
-        Project project = projects.lockById(projectId).orElseThrow(ApiException::notFound);
         Bug bug = bugs.findById(bugId).orElseThrow(ApiException::notFound);
         if (bug.getRevision() != data.expectedRevision()) {
             throw ApiException.conflict("Карточка устарела. Обновите её");
@@ -410,8 +416,83 @@ public class BugService {
         return view(bug);
     }
 
+
+    @Transactional
+    public BugView submit(UUID actorId, UUID bugId, SubmitFixRequest data) {
+        WorkContext context = lockWorkContext(actorId, bugId);
+        Member actor = context.actor();
+        Bug bug = context.bug();
+        requireDeveloper(actor);
+        if (bug.getAssignee() == null || !bug.getAssignee().getId().equals(actor.getId())) {
+            throw ApiException.forbidden();
+        }
+        requireRevision(bug, data.expectedRevision());
+        if (bug.getStatus() != BugStatus.IN_PROGRESS) {
+            throw ApiException.conflict("Передать исправление можно только из статуса «В работе»");
+        }
+        requireIndependentReviewer(bug, actor);
+        String description = data.description() == null ? "" : data.description().strip();
+        if (description.isBlank() || description.length() > 5000) {
+            throw ApiException.validation("description", "Укажите описание от 1 до 5000 символов");
+        }
+        List<String> links = validateFixLinks(data.links());
+        if (data.releaseId() == null) {
+            throw ApiException.validation("releaseId", "Выберите релиз");
+        }
+        Release release = releases.lockForSubmit(data.releaseId(), bug.getProject().getId())
+                .filter(candidate -> !candidate.isReleased())
+                .orElseThrow(() -> ApiException.validation("releaseId",
+                        "Выберите невыпущенный релиз этого проекта"));
+
+        int ordinal = fixes.lastOrdinal(bugId) + 1;
+        Instant now = Instant.now();
+        fixes.save(new Fix(bug, actor, release, ordinal, description, links, now));
+        bug.submit();
+        flushBug();
+        recordStatusChange(bug, actor, "FIX_SUBMITTED", BugStatus.IN_PROGRESS,
+                BugStatus.IN_REVIEW, "Попытка №" + ordinal + ", релиз " + release.getVersion());
+        jdbc.update("""
+                INSERT INTO notifications(id, recipient_id, bug_id, event, created_at, is_read)
+                VALUES (?, ?, ?, ?, ?, false)
+                """, UUID.randomUUID(), bug.getReviewer().getId(), bugId,
+                "FIX_SUBMITTED", java.sql.Timestamp.from(now));
+        return view(bug);
+    }
+
+    private List<String> validateFixLinks(List<String> values) {
+        if (values == null || values.isEmpty() || values.size() > 20) {
+            throw ApiException.validation("links", "Укажите от 1 до 20 HTTPS-ссылок на коммиты или MR");
+        }
+        List<String> result = new ArrayList<>();
+        for (String value : values) {
+            String link = value == null ? "" : value.strip();
+            try {
+                java.net.URI uri = new java.net.URI(link);
+                if (link.isBlank() || link.length() > 2048
+                        || !"https".equalsIgnoreCase(uri.getScheme())
+                        || uri.getHost() == null || uri.getUserInfo() != null) {
+                    throw new java.net.URISyntaxException(link, "Invalid HTTPS URL");
+                }
+            } catch (java.net.URISyntaxException exception) {
+                throw ApiException.validation("links", "Каждая ссылка должна быть HTTPS URL до 2048 символов");
+            }
+            result.add(link);
+        }
+        return List.copyOf(result);
+    }
+
+    @Transactional(readOnly = true)
+    public List<FixView> fixes(UUID actorId, UUID bugId) {
+        requireBug(actorId, bugId);
+        return fixes.findByBugIdOrderByOrdinalDesc(bugId).stream().map(f -> new FixView(
+                f.getId(), f.getOrdinal(), f.getRelease().getId(), f.getRelease().getVersion(),
+                f.getAuthor().getUser().getName(), f.getDescription(), f.getLinks(),
+                f.getSubmittedAt(), f.getAccepted())).toList();
+    }
+
     private WorkContext lockWorkContext(UUID actorId, UUID bugId) {
         UUID projectId = bugs.findProjectId(bugId).orElseThrow(ApiException::notFound);
+        projects.lockById(projectId).orElseThrow(ApiException::notFound);
         Member actor = access.requireMember(actorId, projectId);
         members.lockById(actor.getId()).orElseThrow(ApiException::notFound);
         entityManager.refresh(actor);

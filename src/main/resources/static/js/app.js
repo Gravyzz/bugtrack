@@ -173,6 +173,13 @@ async function projectSettings(projectId, version, message='') {
   shell(`<h1>Настройки проекта ${esc(project.key)}</h1>
     <section><h2>Участники</h2><ul>${project.members.map(member=>
       `<li>${esc(member.name)} — ${member.roles.map(role=>esc(labels.role[role])).join(', ')}</li>`).join('')}</ul></section>
+    ${project.myRoles.includes('MANAGER') ? `
+      <div class="actions">
+        <a class="btn" href="#project/${projectId}/invite">Пригласить участника</a>
+        <a class="btn secondary" href="#project/${projectId}/remove-member">Исключить участника</a>
+        <a class="btn secondary" href="#project/${projectId}/member-roles">Изменить роли</a>
+      </div>
+    ` : ''}
     <section><h2>Релизы</h2>
     ${message?`<p role="status">${esc(message)}</p>`:''}
     ${releases.length?`<ul>${releases.map(release=>
@@ -390,6 +397,147 @@ function canResumeBug(bug, project) {
       && bug.reviewerId !== project.myMemberId;
 }
 
+function canSubmitFix(bug, project) {
+  return project.myRoles.includes('DEVELOPER')
+      && bug.status === 'IN_PROGRESS'
+      && bug.assigneeId === project.myMemberId
+      && Boolean(bug.reviewerId)
+      && bug.reviewerId !== project.myMemberId;
+}
+
+function httpsLink(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+function fixesSection(fixes, bug) {
+  if (!fixes.length) return '';
+  return `<section class="fixes" aria-label="Попытки исправления">
+    <h2>Попытки исправления</h2>
+    ${fixes.map((fix, index) => `<article class="fix-attempt">
+      <h3>Попытка №${esc(fix.ordinal)}${index === 0 && bug.status === 'IN_REVIEW' ? ' — на проверке' : ''}</h3>
+      <p>Релиз попытки: ${esc(fix.releaseVersion)}</p>
+      <p>${esc(fix.author)} · ${date(fix.submittedAt)} (Москва)</p>
+      <p class="fix-description">${esc(fix.description)}</p>
+      <ul>${fix.links.map(link => `<li>${httpsLink(link)
+        ? `<a href="${esc(link)}" target="_blank" rel="noopener noreferrer">${esc(link)}</a>`
+        : esc(link)}</li>`).join('')}</ul>
+      <p>${fix.accepted === true ? 'Принято' : fix.accepted === false ? 'Возвращено' : 'Решение не принято'}</p>
+    </article>`).join('')}
+  </section>`;
+}
+
+async function submitFix(bugId, version) {
+  const bug = await api('/bugs/' + bugId);
+  const project = await api('/projects/' + bug.projectId);
+  if (version !== renderVersion) return;
+  selectedProject = project;
+  document.title = `Передача исправления ${bug.code} | BugTrack`;
+  const key = `bugtrack.submit.${user.id}.${bug.id}`;
+  let draft = {};
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(key) || '{}');
+    if (saved && typeof saved === 'object') draft = saved;
+  } catch {}
+  const savedText = name => typeof draft[name] === 'string' ? draft[name] : '';
+  const back = `<a class="btn secondary" href="#bug/${bug.id}">К карточке</a>`;
+  const savedDraft = () => `<p>Сохранённый черновик:</p><pre class="saved-reason">${esc([
+    savedText('releaseId'), savedText('description'), savedText('links')
+  ].filter(Boolean).join('\n\n'))}</pre>`;
+
+  if (!canSubmitFix(bug, project)) {
+    shell(`<h1>Передача исправления ${esc(bug.code)}</h1>
+      <p>Действие недоступно. Исправление отправляет текущий исполнитель из статуса «В работе».</p>
+      ${Object.keys(draft).length ? savedDraft() : ''}${back}`, 'S12', 'bugs');
+    return;
+  }
+
+  const releases = (await api('/projects/' + bug.projectId + '/releases'))
+      .filter(release => !release.released);
+  if (version !== renderVersion) return;
+  if (!releases.length) {
+    shell(`<h1>Передача исправления ${esc(bug.code)}</h1>
+      <p>Нет невыпущенных релизов. Руководителю нужно добавить релиз.</p>
+      ${Object.keys(draft).length ? savedDraft() : ''}${back}`, 'S12', 'bugs');
+    return;
+  }
+  const releaseItems = {'': 'Выберите релиз'};
+  releases.forEach(release => {
+    releaseItems[release.id] = `${release.version}, ${planDate(release.plannedDate)}`;
+  });
+  const selectedRelease = savedText('releaseId');
+  if (selectedRelease && !releaseItems[selectedRelease]) {
+    releaseItems[selectedRelease] = 'Ранее выбранный релиз недоступен — выберите другой';
+  }
+  shell(`<h1>Передать исправление ${esc(bug.code)}</h1>
+    <p>Укажите релиз исправления и ссылки на коммиты или MR. Плановый релиз бага не изменится.</p>
+    <form id="submit-fix-form" class="form" novalidate>
+      ${field('releaseId', 'Релиз исправления', {required: true, items: releaseItems, value: selectedRelease})}
+      ${field('description', 'Описание исправления', {required: true, rows: true, max: 5000, value: savedText('description')})}
+      ${field('links', 'HTTPS-ссылки на коммиты или MR', {required: true, rows: true, max: 40979, value: savedText('links')})}
+      <p>Одна ссылка на строку. От 1 до 20 ссылок, каждая до 2048 символов.</p>
+      <p class="message" role="alert" tabindex="-1"></p>
+      <div class="actions">
+        <button class="btn" type="submit">Передать на проверку</button>
+        ${back}
+        <button class="btn secondary" type="button" id="reload-submit" hidden>Загрузить актуальные данные</button>
+      </div>
+    </form>`, 'S12', 'bugs');
+
+  const form = document.querySelector('#submit-fix-form');
+  const button = form.querySelector('button[type=submit]');
+  const reload = form.querySelector('#reload-submit');
+  const values = () => Object.fromEntries(new FormData(form));
+  const saveDraft = () => {
+    try { sessionStorage.setItem(key, JSON.stringify(values())); } catch {}
+  };
+  form.addEventListener('input', saveDraft);
+  form.addEventListener('change', saveDraft);
+  reload.addEventListener('click', () => { saveDraft(); render(); });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (button.disabled) return;
+    saveDraft();
+    const data = values();
+    const description = data.description.trim();
+    const links = data.links.split(/\r?\n/).map(link => link.trim()).filter(Boolean);
+    const errors = {};
+    if (!releases.some(release => release.id === data.releaseId)) errors.releaseId = 'Выберите невыпущенный релиз';
+    if (!description || description.length > 5000) errors.description = 'Укажите описание от 1 до 5000 символов';
+    if (!links.length || links.length > 20 || links.some(link => link.length > 2048 || !httpsLink(link))) {
+      errors.links = 'Укажите от 1 до 20 HTTPS-ссылок до 2048 символов каждая';
+    }
+    if (Object.keys(errors).length) {
+      formErrors(new ApiError(400, {message: 'Проверьте поля исправления.', fields: errors}), form);
+      return;
+    }
+    button.disabled = true;
+    button.textContent = 'Отправка…';
+    try {
+      await api(`/bugs/${bug.id}/submit`, {
+        method: 'POST',
+        body: {expectedRevision: bug.revision, releaseId: data.releaseId, description, links}
+      });
+      try { sessionStorage.removeItem(key); } catch {}
+      if (version === renderVersion) location.hash = '#bug/' + bug.id;
+    } catch (error) {
+      if (version !== renderVersion) return;
+      if (error.status === 401) { handleError(error); return; }
+      const uncertain = !(error instanceof ApiError) || error.status === 0 || error.status >= 500;
+      formErrors(uncertain ? new ApiError(error.status || 0, {
+        message: 'Результат отправки не подтверждён. Черновик сохранён. Загрузите актуальные данные перед повтором.'
+      }) : error, form);
+      button.textContent = 'Передать на проверку';
+      if (error.status === 409 || uncertain) reload.hidden = false;
+      else button.disabled = false;
+    }
+  });
+}
+
 function workflowButtons(bug, project) {
   return `
     ${canTakeBug(bug, project)
@@ -412,6 +560,7 @@ function workflowScreen(bug, project)
 {
   if (bug.status === 'REJECTED') return 'S18';
   if (bug.status === 'IN_PROGRESS') return 'S11';
+  if (bug.status === 'IN_REVIEW') return 'S13';
   if (bug.status === 'RETURNED') return 'S15';
 
   if (bug.status === 'OPEN') {
@@ -494,6 +643,8 @@ async function bugCard(bugId,version) {
   if(version!==renderVersion)return;
   selectedProject=project;document.title=`${bug.code} | BugTrack`;
   const screen = workflowScreen(bug, project);
+  const fixes = await api('/bugs/' + bugId + '/fixes');
+  if (version !== renderVersion) return;
   shell(`<h1>${esc(bug.code)} ${esc(bug.title)}</h1><p class="status-line"><span>Статус: ${labels.status[bug.status]}</span><span>Приоритет: ${labels.priority[bug.priority]}</span></p>
     <div class="card-grid"><dl class="details">${detail('Описание',bug.description)}${detail('Шаги воспроизведения',bug.steps)}${detail('Ожидаемый результат',bug.expected)}${detail('Фактический результат',bug.actual)}${detail('Окружение',bug.environment)}</dl>
     <dl class="details">${detail('Автор',bug.author)}${detail('Серьёзность',labels.severity[bug.severity])}${detail('Исполнитель',bug.assignee || 'Не назначен')}${detail('Проверяющий',bug.reviewer||'Не назначен')}${detail('Целевой релиз',bug.targetReleaseVersion || 'Не выбран')}${detail('Дедлайн',planDate(bug.deadline))}${bug.targetReleaseId ? detail('Мешает выпуску', bug.blocksRelease ? 'Да' : 'Нет') + detail('Основание', bug.basis) : ''}${detail('Создан (Москва)',date(bug.createdAt))}</dl></div>
@@ -512,6 +663,7 @@ async function bugCard(bugId,version) {
         <button class="btn secondary" type="submit">Прикрепить файлы</button>
       </form>` : ''}
     </section>
+    ${fixesSection(fixes, bug)}
     <div class="actions">
       ${canEditDetails(bug, project) ? `<a class="btn secondary" href="#bug/${bug.id}/edit">Изменить описание</a>` : ''}
       ${bug.status === 'CLOSED' && bug.fixedReleasePublished && project.canCreateBug
@@ -521,6 +673,8 @@ async function bugCard(bugId,version) {
         ? `<a class="btn" href="#bug/${bug.id}/reopen">Переоткрыть</a>` : ''}
       ${bug.status === 'REJECTED' && project.myRoles.includes('MANAGER')
         ? `<a class="btn" href="#bug/${bug.id}/restore">Восстановить</a>` : ''}
+      ${canSubmitFix(bug, project)
+        ? `<a class="btn" href="#bug/${bug.id}/submit">Передать исправление</a>` : ''}
       ${workflowButtons(bug, project)}
       ${canConfirmBug(bug, project)
       ? `<a class="btn" href="#bug/${bug.id}/confirm">Подтвердить и запланировать</a>` : ''}
@@ -964,7 +1118,9 @@ async function refuseBug(bugId, version) {
 }
 
 async function history(bugId, version) {
-  const [bug, entries] = await Promise.all([api('/bugs/' + bugId), api('/bugs/' + bugId + '/history')]);
+  const [bug, entries, fixes] = await Promise.all([
+    api('/bugs/' + bugId), api('/bugs/' + bugId + '/history'), api('/bugs/' + bugId + '/fixes')
+  ]);
   const project = await api('/projects/' + bug.projectId);
   if (version !== renderVersion) return;
   selectedProject = project;
@@ -984,7 +1140,9 @@ async function history(bugId, version) {
     RECURRENCE_REPORTED: 'сообщил о повторном проявлении',
     DESCRIPTION_EDITED: 'изменил описание',
     ATTACHMENT_ADDED: 'добавил вложение',
-    COMMENT_ADDED: 'оставил комментарий'
+    COMMENT_ADDED: 'оставил комментарий',
+    FIX_SUBMITTED: 'передал исправление на проверку',
+    MEMBERSHIP_CHANGED: 'изменил назначения из-за изменения участия'
   };
 
   const rows = entries.map(h => `
@@ -997,6 +1155,7 @@ async function history(bugId, version) {
     </li>`).join('');
 
   shell(`<h1>История ${esc(bug.code)}</h1>
+    ${fixesSection(fixes, bug)}
     <ul class="history">${rows}</ul>
     <form id="comment-form" class="form">
       ${field('text','Комментарий',{required:true,rows:true,max:5000})}
@@ -1006,6 +1165,281 @@ async function history(bugId, version) {
     <a class="btn secondary" href="#bug/${bugId}">К карточке</a>`, 'S25', 'bugs');
   submitSetupForm('#comment-form', `/bugs/${bugId}/comments`, version,
     values => ({text:values.text}), () => render());
+}
+
+
+function teamRoleField(selected = ['DEVELOPER']) {
+  const values = Object.keys(labels.role);
+  const variants = {};
+  for (let mask = 1; mask < (1 << values.length); mask++) {
+    const roles = values.filter((_, i) => mask & (1 << i));
+    variants[roles.slice().sort().join(',')] = roles.map(r => labels.role[r]).join(', ');
+  }
+  return field('roles', 'Роли', {
+    items: variants, value: selected.slice().sort().join(','), required: true
+  });
+}
+
+function selectedTeamRoles(form) {
+  return form.elements.namedItem('roles').value.split(',');
+}
+
+async function teamProject(projectId, version) {
+  const project = await api('/projects/' + projectId);
+  if (version !== renderVersion) return null;
+  if (!project.myRoles.includes('MANAGER')) {
+    throw new ApiError(403, {message: 'Управлять участниками может только руководитель.'});
+  }
+  selectedProject = project;
+  return project;
+}
+
+async function teamSettings(projectId, version) {
+  const project = await teamProject(projectId, version);
+  if (!project) return;
+  const releases = await api('/projects/' + projectId + '/releases');
+  if (version !== renderVersion) return;
+  document.title = 'Настройки проекта | BugTrack';
+  shell(`<h1>Настройки проекта</h1>
+    <p>Участники</p>
+    <p>${project.members.map(m =>
+      `${esc(m.name)} — ${m.roles.map(r => esc(labels.role[r])).join(', ')}.`
+    ).join(' ')}</p>
+    <div class="actions">
+      <a class="btn" href="#project/${projectId}/invite">Пригласить участника</a>
+      <a class="btn secondary" href="#project/${projectId}/remove-member">Исключить участника</a>
+      <a class="btn secondary" href="#project/${projectId}/member-roles">Изменить роли</a>
+    </div>
+    <p>Релизы</p>
+    ${releases.length ? releases.map(r =>
+      `<p>${esc(r.version)} — ${planDate(r.plannedDate)}, ${r.released ? 'выпущен' : 'не выпущен'}.</p>`
+    ).join('') : '<p>Релизы пока не добавлены.</p>'}
+    <a class="btn secondary" href="#project/${projectId}">К багам</a>`, 'S05', 'settings');
+}
+
+async function teamInvitations(projectId, version) {
+  if (!await teamProject(projectId, version)) return;
+  const invites = await api('/projects/' + projectId + '/invitations');
+  if (version !== renderVersion) return;
+  document.title = 'Приглашение участника | BugTrack';
+  shell(`<h1>Приглашение участника</h1>
+    <p>Ссылка действует семь дней с момента создания.</p>
+    <p>Приглашённый входит в свой аккаунт и подтверждает вступление.
+       Отозванная или истёкшая ссылка не добавляет участника.</p>
+    <form class="form" id="invite-form" novalidate>
+      ${teamRoleField()}
+      <p class="message" role="alert" tabindex="-1"></p>
+      <button class="btn" type="submit">Создать приглашение</button>
+    </form>
+    <section class="team-stack" id="created-invite" aria-live="polite"></section>
+    <section class="team-stack" id="invites"></section>
+    <a class="btn secondary" href="#project/${projectId}/settings">К настройкам</a>`, 'S19', 'settings');
+
+  const form = document.querySelector('#invite-form');
+  const box = document.querySelector('#invites');
+  let freshId = null;
+  const draw = () => {
+    box.innerHTML = invites.map(i => `
+      <div class="team-stack">
+        <p>${i.roles.map(r => esc(labels.role[r])).join(', ')}.
+           Создано: ${date(i.createdAt)}. Действует до: ${date(i.expiresAt)}.</p>
+        ${i.revoked ? '<p>Приглашение отозвано.</p>' :
+          new Date(i.expiresAt) <= new Date() ? '<p>Срок действия истёк.</p>' :
+          `<button class="btn" type="button" data-revoke="${i.id}">Отозвать приглашение</button>`}
+      </div>`).join('');
+  };
+  draw();
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = form.querySelector('button');
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      const invite = await api('/projects/' + projectId + '/invitations', {
+        method: 'POST', body: {roles: selectedTeamRoles(form)}
+      });
+      if (version !== renderVersion) return;
+      freshId = invite.id;
+      const link = new URL(location.pathname, location.origin);
+      link.hash = 'invite/' + invite.token;
+      document.querySelector('#created-invite').innerHTML = `
+        <p>Ссылка создана ${date(invite.createdAt)}, действует до ${date(invite.expiresAt)}.</p>
+        <div class="field"><label for="invite-link">Ссылка приглашения</label>
+          <input id="invite-link" readonly value="${esc(link.href)}"></div>
+        <p>Скопируйте ссылку. После обновления страницы она не показывается повторно.</p>`;
+      document.querySelector('#invite-link').addEventListener('click', e => e.target.select());
+      invites.unshift(invite);
+      form.elements.namedItem('roles').disabled = true;
+      button.hidden = true;
+      form.querySelector('[role=alert]').textContent = '';
+      draw();
+    } catch (error) {
+      if (version !== renderVersion) return;
+      if (error.status === 401) handleError(error);
+      else formErrors(error, form);
+    } finally { button.disabled = false; }
+  });
+  box.addEventListener('click', async event => {
+    const button = event.target.closest('[data-revoke]');
+    if (!button || button.disabled) return;
+    if (!confirm('Отозвать приглашение? По этой ссылке больше нельзя будет вступить.')) return;
+    button.disabled = true;
+    try {
+      await api(`/projects/${projectId}/invitations/${button.dataset.revoke}/revoke`, {method: 'POST'});
+      if (version !== renderVersion) return;
+      invites.find(i => i.id === button.dataset.revoke).revoked = true;
+      if (freshId === button.dataset.revoke) document.querySelector('#created-invite').innerHTML = '';
+      draw();
+    } catch (error) {
+      if (version === renderVersion) { handleError(error); button.disabled = false; }
+    }
+  });
+}
+
+async function acceptTeamInvitation(token, version) {
+  selectedProject = null;
+  const invitation = await api('/invitations/' + encodeURIComponent(token));
+  if (version !== renderVersion) return;
+  document.title = 'Вступление в проект | BugTrack';
+  shell(`<h1>Приглашение в проект ${esc(invitation.projectName)}</h1>
+    <p>Роли: ${invitation.roles.map(r => esc(labels.role[r])).join(', ')}.</p>
+    <p>Действует до ${date(invitation.expiresAt)}.</p>
+    <p>Вы вошли как ${esc(user.name)}.
+       Если вы уже участвуете в проекте, ваши роли сохранятся.</p>
+    <button class="btn" id="accept-invite" type="button">Подтвердить вступление</button>
+    <a class="btn secondary" href="#projects">Мои проекты</a>`, 'S19');
+  document.querySelector('#accept-invite').addEventListener('click', async event => {
+    const button = event.currentTarget;
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      const result = await api('/invitations/' + encodeURIComponent(token) + '/accept', {method: 'POST'});
+      if (version === renderVersion) location.hash = 'project/' + result.projectId;
+    } catch (error) {
+      if (version === renderVersion) { handleError(error); button.disabled = false; }
+    }
+  });
+}
+
+async function changeTeamMember(projectId, version, removing) {
+  const project = await teamProject(projectId, version);
+  if (!project) return;
+  const team = await api('/projects/' + projectId + '/members');
+  if (version !== renderVersion) return;
+  const title = removing ? 'Исключение участника' : 'Изменение ролей';
+  document.title = title + ' | BugTrack';
+  shell(`<h1>${title}</h1>
+    <p id="member-impact" aria-live="polite"></p>
+    <p>Авторство и история сохранятся. Нельзя исключить последнего руководителя
+       или снять его роль. Для передачи проверок необходима допустимая замена.</p>
+    <form class="form team-member-form" id="member-form" novalidate>
+      ${field('memberId', 'Участник', {required: true,
+        items: Object.fromEntries(team.map(m => [m.id,
+          m.name + ', ' + m.roles.map(r => labels.role[r]).join(', ')]))})}
+      ${removing ? field('reason', 'Причина', {rows: true, required: true, max: 2000}) : teamRoleField()}
+      <div class="team-stack" id="review-replacements"></div>
+      <p class="message" role="alert" tabindex="-1"></p>
+      <div class="actions"><button class="btn" type="submit" disabled>${removing ? 'Исключить участника' : 'Сохранить роли'}</button></div>
+      <div class="actions"><a class="btn secondary" href="#project/${projectId}/settings">Отмена</a></div>
+    </form>`, removing ? 'S20' : 'S05', 'settings');
+  const form = document.querySelector('#member-form');
+  const button = form.querySelector('[type=submit]');
+  const memberSelect = form.elements.namedItem('memberId');
+  let impact = null;
+  let requestNumber = 0;
+  let saving = false;
+
+  function showImpact() {
+    if (!impact) return;
+    const roles = removing ? [] : selectedTeamRoles(form);
+    const losesDeveloper = removing ||
+      impact.member.roles.includes('DEVELOPER') && !roles.includes('DEVELOPER');
+    const losesReviewer = removing ||
+      impact.member.roles.some(r => ['TESTER', 'MANAGER'].includes(r)) &&
+      !roles.some(r => ['TESTER', 'MANAGER'].includes(r));
+    const freed = losesDeveloper ? impact.bugs.filter(b => b.assignee) : [];
+    document.querySelector('#member-impact').textContent = freed.length
+      ? 'Будут открыты без исполнителя: ' + freed.map(b => b.code).join(', ') +
+        '. Если баг на проверке, попытка прервётся; потребуется новая.'
+      : 'Назначения исполнителя сохранятся.';
+    const reviewBugs = losesReviewer ? impact.bugs.filter(b => b.reviewer) : [];
+    document.querySelector('#review-replacements').innerHTML = reviewBugs.length
+      ? reviewBugs.map(b => {
+          const candidates = team.filter(m => m.id !== impact.member.id && m.id !== b.assigneeId &&
+            m.roles.some(r => ['TESTER', 'MANAGER'].includes(r)));
+          return field('replacement-' + b.bugId, 'Замена проверяющего — ' + esc(b.code), {
+            required: true, items: {'': 'Выберите замену',
+              ...Object.fromEntries(candidates.map(m => [m.id, m.name]))}
+          });
+        }).join('')
+      : '<div class="field"><label for="no-replacement">Замена проверяющего</label><select id="no-replacement" disabled><option>Не требуется</option></select></div>';
+  }
+
+  async function loadImpact() {
+    const request = ++requestNumber;
+    impact = null;
+    button.disabled = true;
+    const memberId = memberSelect.value;
+    try {
+      const result = await api(`/projects/${projectId}/members/${memberId}/impact`);
+      if (version !== renderVersion || request !== requestNumber) return;
+      impact = result;
+      if (!removing) form.elements.namedItem('roles').value =
+        result.member.roles.slice().sort().join(',');
+      showImpact();
+      button.disabled = false;
+    } catch (error) {
+      if (version === renderVersion && request === requestNumber) handleError(error);
+    }
+  }
+  memberSelect.addEventListener('change', loadImpact);
+  if (!removing) form.elements.namedItem('roles').addEventListener('change', showImpact);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (saving || !impact || button.disabled) return;
+    const replacements = {};
+    for (const select of form.querySelectorAll('select[name^="replacement-"]')) {
+      if (!select.value) {
+        formErrors(new ApiError(400, {message: 'Выберите замену для каждой проверки.'}), form);
+        select.focus();
+        return;
+      }
+      replacements[select.name.slice('replacement-'.length)] = select.value;
+    }
+    const body = {expectedRevision: impact.member.revision, replacements};
+    if (removing) {
+      body.reason = form.elements.namedItem('reason').value.trim();
+      if (!body.reason) {
+        formErrors(new ApiError(400, {message: 'Укажите причину исключения.',
+          fields: {reason: 'Укажите причину'}}), form);
+        return;
+      }
+      if (!confirm('Исключить ' + impact.member.name + ' из проекта?')) return;
+    } else body.roles = selectedTeamRoles(form);
+    saving = true;
+    const memberId = impact.member.id;
+    form.querySelectorAll('input,select,textarea,button').forEach(el => el.disabled = true);
+    try {
+      await api(`/projects/${projectId}/members/${memberId}/${removing ? 'remove' : 'roles'}`, {
+        method: removing ? 'POST' : 'PUT', body
+      });
+      if (version !== renderVersion) return;
+      location.hash = memberId === project.myMemberId
+        ? 'projects' : 'project/' + projectId + '/settings';
+    } catch (error) {
+      if (version !== renderVersion) return;
+      form.querySelectorAll('input,select,textarea,button').forEach(el => el.disabled = false);
+      if (error.status === 401) handleError(error);
+      else {
+        formErrors(error, form);
+        if (error.status === 409) {
+          form.querySelector('[role=alert]').textContent +=
+            ' Обновите страницу и заново проверьте назначения.';
+        }
+      }
+    } finally { saving = false; }
+  });
+  await loadImpact();
 }
 
 function handleError(error){
@@ -1023,13 +1457,21 @@ async function render(){
   }
   shell('<p role="status">Загрузка…</p>');
   try{
-    if(parts[0]==='project'&&parts[1]){
-      if(parts[2]==='new')await newBug(parts[1],version);
-      else if(parts[2]==='settings')await projectSettings(parts[1],version);
-      else if(parts[2]==='publish' && parts[3])await publishRelease(parts[1],parts[3],version);
-      else await bugList(parts[1],version);
+    if (parts[0] === 'invite' && parts[1]) {
+      await acceptTeamInvitation(parts[1], version);
+    } else if (parts[0] === 'project' && parts[1]) {
+      if (parts[2] === 'new') await newBug(parts[1], version);
+      else if (parts[2] === 'settings') await projectSettings(parts[1], version);
+      else if (parts[2] === 'publish' && parts[3]) {
+        await publishRelease(parts[1], parts[3], version);
+      }
+      else if (parts[2] === 'invite') await teamInvitations(parts[1], version);
+      else if (parts[2] === 'remove-member') await changeTeamMember(parts[1], version, true);
+      else if (parts[2] === 'member-roles') await changeTeamMember(parts[1], version, false);
+      else await bugList(parts[1], version);
+    } else if (parts[0] === 'projects' && parts[1] === 'new') {
+      newProject(version);
     }
-    else if(parts[0]==='projects'&&parts[1]==='new')newProject(version);
     else if (parts[0] === 'bug' && parts[1]) {
       if (parts[2] === 'history') await history(parts[1], version);
       else if (parts[2] === 'edit') await editDescription(parts[1], version);
@@ -1040,6 +1482,7 @@ async function render(){
       else if (parts[2] === 'reopen') await repeatBug(parts[1], version, false);
       else if (parts[2] === 'recurrence') await repeatBug(parts[1], version, true);
       else if (parts[2] === 'restore') await confirmBug(parts[1], version, false, true);
+      else if (parts[2] === 'submit') await submitFix(parts[1], version);
       else await bugCard(parts[1], version);
     }
     else await projects(version);
