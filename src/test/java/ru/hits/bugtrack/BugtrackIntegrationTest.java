@@ -57,6 +57,7 @@ class BugtrackIntegrationTest {
     @Autowired UserSessionRepository sessions;
     @Autowired ProjectRepository projects;
     @Autowired BugService bugService;
+    @Autowired ru.hits.bugtrack.service.ProjectService projectService;
     @Autowired MemberRepository members;
     @Autowired ReleaseRepository releases;
     @Autowired JdbcTemplate jdbc;
@@ -430,6 +431,30 @@ class BugtrackIntegrationTest {
         assertThat(refused.blocksRelease()).isEqualTo(open.blocksRelease());
         assertThat(bugService.history(f.managerUserId(), open.id())).extracting(HistoryView::action).containsExactly("CREATED", "CONFIRMED", "TAKEN", "REFUSED");
     }
+    @Test
+    void unchangedPlanKeepsRevisionHistoryAndNotifications() {
+        WorkFixture f = workFixture();
+        BugView open = openWorkBug(f, null);
+        BugView saved = bugService.updatePlan(f.managerUserId(), open.id(), workPlan(f, open.revision(), null));
+        assertThat(saved.revision()).isEqualTo(open.revision());
+        assertThat(bugService.history(f.managerUserId(), open.id()))
+                .extracting(HistoryView::action).containsExactly("CREATED", "CONFIRMED");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM notifications WHERE bug_id=? AND event='PLAN_UPDATED'",
+                Long.class, open.id())).isZero();
+    }
+
+    @Test
+    void managerCanCorrectPastReleaseDateButMustRespectBugDeadlines() {
+        WorkFixture f = workFixture();
+        LocalDate yesterday = LocalDate.now(ZoneId.of("Europe/Moscow")).minusDays(1);
+        UUID past = newRelease(f, "PAST", yesterday.minusDays(1));
+        projectService.updateRelease(f.managerUserId(), f.projectId(), past, yesterday);
+        assertThat(releases.findById(past).orElseThrow().getPlannedDate()).isEqualTo(yesterday);
+        openWorkBug(f, null);
+        assertThatThrownBy(() -> projectService.updateRelease(f.managerUserId(), f.projectId(), f.releaseId(), yesterday))
+                .isInstanceOf(ApiException.class);
+    }
+
     @Test
     void workRejectsStaleRevisionWithoutWritingHistory() {
         WorkFixture f = workFixture();
