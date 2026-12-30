@@ -127,9 +127,6 @@ public class ProjectService {
         requireManager(userId, projectId);
         Release release = releases.findByIdAndProjectId(releaseId, projectId).orElseThrow(ApiException::notFound);
         if (release.isReleased()) throw ApiException.conflict("Релиз уже выпущен");
-        if (plannedDate.isBefore(LocalDate.now(ZoneId.of("Europe/Moscow")))) {
-            throw ApiException.validation("plannedDate", "Дата релиза не может быть раньше сегодня");
-        }
         if (bugs.findByPlan_TargetReleaseIdAndStatusInOrderById(releaseId, UNFINISHED).stream()
                 .anyMatch(bug -> bug.getDeadline() != null && bug.getDeadline().isAfter(plannedDate))) {
             throw ApiException.validation("plannedDate", "Сначала скорректируйте дедлайны багов этого релиза");

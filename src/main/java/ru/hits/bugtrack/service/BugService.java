@@ -132,6 +132,15 @@ public class BugService {
         }
 
         String basis = data.basis().strip();
+        if (from == null && bug.getPriority() == data.priority()
+                && bug.getTargetRelease() != null && bug.getTargetRelease().getId().equals(data.targetReleaseId())
+                && data.deadline().equals(bug.getDeadline())
+                && basis.equals(bug.getBasis())
+                && bug.getReviewer() != null && bug.getReviewer().getId().equals(data.reviewerId())
+                && Objects.equals(previousAssignee == null ? null : previousAssignee.getId(), data.assigneeId())
+                && bug.isBlocksRelease() == data.blocksRelease()) {
+            return view(bug);
+        }
         boolean restoring = from == BugStatus.REJECTED;
         String before = restoring ? rejectionSnapshot(bug) : from == null ? planSnapshot(bug) : BugStatus.NEW.name();
         if (restoring) bug.clearRejection();

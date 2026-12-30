@@ -12,6 +12,7 @@ let registrationNotice = '';
 let selectedProject = null;
 let renderVersion = 0;
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const moscowToday = () => new Intl.DateTimeFormat('sv-SE', {timeZone: 'Europe/Moscow', dateStyle: 'short'}).format(new Date());
 const date = value => new Intl.DateTimeFormat('ru-RU',{dateStyle:'short',timeStyle:'short',timeZone:'Europe/Moscow'}).format(new Date(value));
 const options = (map, selected='', all=false) => (all?'<option value="">Все</option>':'') + Object.entries(map).map(([key,label])=>`<option value="${esc(key)}" ${key===selected?'selected':''}>${esc(label)}</option>`).join('');
 const planDate = value => value ? value.split('-').reverse().join('.') : 'Не задан';
@@ -42,9 +43,14 @@ async function api(path, {method='GET', body}={}) {
 function shell(content, screen='', current='') {
   const showLogout = ['S03', 'S05', 'S06', 'S26', 'S27'].includes(screen);
   app.setAttribute('aria-busy','false');
-  app.innerHTML=`<div class="shell"><header class="header"><a class="brand" href="#projects">BugTrack</a>
+  app.innerHTML=`<div class="shell"><header class="header">
+    ${user ? '<button type="button" class="skip-link">К содержимому</button>' : ''}
+    <a class="brand" href="#projects">BugTrack</a>
     ${user?`<nav class="nav" aria-label="Основная навигация"><a href="#projects" ${current==='projects'?'aria-current="page"':''}>Мои проекты</a>${selectedProject?`<a href="#project/${selectedProject.id}" ${current==='bugs'?'aria-current="page"':''}>Баги</a><a href="#project/${selectedProject.id}/settings" ${current==='settings'?'aria-current="page"':''}>Настройки</a>`:''}</nav>${showLogout ? '<button type="button" class="btn secondary header-logout" id="logout">Выйти</button>' : ''}`:''}
     </header><main id="content" class="content" data-screen="${screen}" tabindex="-1">${content}</main></div>`;
+  app.querySelector('.skip-link')?.addEventListener('click', () => {
+    app.querySelector('#content').focus();
+  });
   document.querySelector('#logout')?.addEventListener('click', async event=>{
     event.target.disabled=true;
     try { await api('/auth/logout',{method:'POST'}); user=null; selectedProject=null; location.hash='login'; render(); }
@@ -245,7 +251,7 @@ async function publishRelease(projectId, releaseId, version) {
   }
   document.title = `Выпуск ${preview.release.version} | BugTrack`;
   const targets = {'': 'Выберите релиз'};
-  const today = new Intl.DateTimeFormat('sv-SE', {timeZone: 'Europe/Moscow', dateStyle: 'short'}).format(new Date());
+  const today = moscowToday();
   for (const release of releases) {
     if (!release.released && release.id !== releaseId && release.plannedDate >= today) {
       targets[release.id] = `${release.version} — ${planDate(release.plannedDate)}`;
@@ -914,6 +920,11 @@ async function confirmBug(bugId, version, editing = false, restoring = false) {
     const impact = values.get('blocksRelease');
     const release = releases.find(item => item.id === values.get('targetReleaseId'));
     const output = form.querySelector('#plan-recommendation');
+    const today = moscowToday();
+    if (release && release.plannedDate < today) {
+      output.textContent = 'Дата релиза прошла. Задать новый дедлайн невозможно. Выберите другой релиз или измените его дату.';
+      return;
+    }
     if (impact === '') {
       output.textContent = 'Укажи, мешает ли баг выпуску, чтобы увидеть рекомендацию';
       return;
@@ -927,17 +938,9 @@ async function confirmBug(bugId, version, editing = false, restoring = false) {
 
     let deadline = release?.plannedDate;
     if (release && days !== undefined) {
-      const parts = new Intl.DateTimeFormat('en', {
-        timeZone: 'Europe/Moscow',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit'
-      }).formatToParts(new Date());
-
-      const get = type => Number(parts.find(parts => parts.type === type).value);
-      const suggested = new Date(Date.UTC(
-          get('year'), get('month') - 1, get('day') + days
-      )).toISOString().slice(0,10);
+      const dateLimit = new Date(today + 'T00:00:00Z');
+      dateLimit.setUTCDate(dateLimit.getUTCDate() + days);
+      const suggested = dateLimit.toISOString().slice(0, 10);
       if (suggested < deadline) {
         deadline = suggested;
       }
@@ -1296,6 +1299,7 @@ async function history(bugId, version) {
       <button class="btn" type="submit">Добавить комментарий</button>
     </form>
     <a class="btn secondary" href="#bug/${bugId}">К карточке</a>`, 'S25', 'bugs');
+  watchUnsavedChanges(document.querySelector('#comment-form'));
   submitSetupForm('#comment-form', `/bugs/${bugId}/comments`, version,
     values => ({text:values.text}), () => render());
 }
